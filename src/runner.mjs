@@ -72,6 +72,84 @@ const _runnerDir      = dirname(fileURLToPath(import.meta.url));
 const MERLIN32_MACROS = resolve(_runnerDir, '..', 'macros');
 
 // ---------------------------------------------------------------------------
+// _normAbsPath — canonicalise a user-supplied absolute include path.
+//
+// Handles the URL.pathname format that vitest's `new URL(...).pathname` emits
+// on Windows: '/C:/some/path' → 'C:\...' (leading slash from URL)
+// and the path.join artifact: '\C:\some\path' → 'C:\...' (backslash from join).
+// ---------------------------------------------------------------------------
+function _normAbsPath(p) {
+  const first = p.charCodeAt(0);
+  if ((first === 47 || first === 92) && /^[A-Za-z]:/.test(p.slice(1))) p = p.slice(1);
+  return resolve(p);
+}
+
+// ---------------------------------------------------------------------------
+// _resolveAllSources — resolve mixed file-path / inline-snippet source lists
+//
+// `includes` entries:
+//   string                              — file path, default placement 'before'
+//   { src: string, placement?, order? } — file path with explicit positioning
+//
+// `inlineItems` entries:
+//   string                              — literal assembly source, placement 'before'
+//   { src: string, placement?, order? } — literal assembly source with explicit positioning
+//
+// Sorting within each placement group:
+//   'before': items without an explicit order sort to the HEAD  (key = -Infinity)
+//   'after':  items without an explicit order sort to the TAIL  (key = +Infinity)
+// Array.prototype.sort is stable, so relative insertion order is preserved when
+// two items share the same effective key.
+//
+// Inline snippets are written to numbered temp files inside tmpDir.
+// File paths (from both sources) are canonicalised via _normAbsPath.
+//
+// Returns { beforePaths, afterPaths } — absolute paths in their final order.
+// ---------------------------------------------------------------------------
+async function _resolveAllSources(includes, inlineItems, tmpDir, genName) {
+  // Normalise includes entries: both string and object forms carry a file path in `src`.
+  const fromIncludes = includes.map(item =>
+    typeof item === 'string'
+      ? { placement: 'before', _path: _normAbsPath(item) }
+      : { placement: item.placement ?? 'before', order: item.order, _path: _normAbsPath(item.src) }
+  );
+
+  // Normalise inline entries: string or object → literal source code.
+  const fromInline = (inlineItems || []).map(item =>
+    typeof item === 'string'
+      ? { placement: 'before', _src: item }
+      : { placement: item.placement ?? 'before', order: item.order, _src: item.src }
+  );
+
+  const all    = [...fromIncludes, ...fromInline];
+  const before = all.filter(i => (i.placement ?? 'before') === 'before');
+  const after  = all.filter(i => i.placement === 'after');
+
+  before.sort((a, b) => (a.order ?? -Infinity) - (b.order ?? -Infinity));
+  after.sort( (a, b) => (a.order ??  Infinity) - (b.order ??  Infinity));
+
+  const writePaths = async (items, prefix) => {
+    const paths = [];
+    let idx = 0;
+    for (const item of items) {
+      if (item._path !== undefined) {
+        paths.push(item._path);
+      } else {
+        const p = join(tmpDir, `${genName}_${prefix}${idx++}.s`);
+        await writeFile(p, item._src, 'utf8');
+        paths.push(p);
+      }
+    }
+    return paths;
+  };
+
+  return {
+    beforePaths: await writePaths(before, 'ib'),
+    afterPaths:  await writePaths(after,  'ia'),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // _runTest — private core (ORCA/M): assemble, link, execute, parse
 //
 // absSource  absolute path to the .s source file
@@ -273,11 +351,21 @@ async function _runTestMerlin32(absSource, sourceDir, tmpDir, opts = {}) {
  *   Assembly label of the function under test.  Must be defined in one of
  *   the included source files (or their transitive includes).
  *
- * @param {string[]} [config.includes=[]]
- *   Absolute paths to .s source files that define the function under test and
- *   any dependencies.
+ * @param {Array}    [config.includes=[]]
+ *   Source files included with the harness.  Each entry is one of:
+ *     string                               — absolute path to a .s file (default placement 'before')
+ *     { src: string, placement?, order? }  — path with explicit placement and sort order
  *   ORCA/M: included via `copy` directives.
  *   Merlin32: included via `put` directives.
+ *
+ * @param {Array}    [config.inline=[]]
+ *   Inline assembly snippets merged into the source list alongside `includes`.
+ *   Each entry is one of:
+ *     string                               — literal assembly source (default placement 'before')
+ *     { src: string, placement?, order? }  — literal source with explicit positioning
+ *   placement 'before' sorts before the `includes` files (default); 'after' sorts after.
+ *   Items without an explicit order go to the head of 'before' or tail of 'after'.
+ *   Plain strings in `inline` are source code, not file paths.
  *
  * @param {object}   [config.registers={}]
  *   Initial 16-bit CPU register values: { A?, X?, Y? }.
@@ -300,6 +388,7 @@ export async function runGeneratedTest(config, opts = {}) {
     call,
     callMode      = 'jsl',
     includes      = [],
+    inline        = [],
     registers     = {},
     memory        = [],
     captureMemory = [],
@@ -319,12 +408,12 @@ export async function runGeneratedTest(config, opts = {}) {
   try {
     if (assembler === 'merlin32') {
       return await _runGeneratedMerlin32(
-        { harnessFile, call, callMode, includes, registers, memory, captureMemory, allocMemory },
+        { harnessFile, call, callMode, includes, inline, registers, memory, captureMemory, allocMemory },
         genName, tmpDir, opts
       );
     }
     return await _runGeneratedOrca(
-      { harnessFile, call, callMode, includes, registers, memory, captureMemory, allocMemory },
+      { harnessFile, call, callMode, includes, inline, registers, memory, captureMemory, allocMemory },
       genName, tmpDir, opts
     );
   } finally {
@@ -400,7 +489,7 @@ function _emitRegSetup(registers, indent, emit, assembler = 'orca') {
 // _runGeneratedOrca — generate and run an ORCA/M harness
 // ---------------------------------------------------------------------------
 async function _runGeneratedOrca(config, genName, tmpDir, opts) {
-  const { harnessFile, call, callMode = 'jsl', includes, registers, memory, captureMemory, allocMemory } = config;
+  const { harnessFile, call, callMode = 'jsl', includes, inline, registers, memory, captureMemory, allocMemory } = config;
 
   const aunitS = join(_runnerDir, 'lib', 'aunit.s');
   const ioS    = join(_runnerDir, 'lib', 'io.s');
@@ -408,10 +497,13 @@ async function _runGeneratedOrca(config, genName, tmpDir, opts) {
   // Normalize an absolute path to forward slashes for ORCA/M copy directives.
   const copyPath = (p) => p.replace(/\\/g, '/');
 
+  const { beforePaths, afterPaths } = await _resolveAllSources(includes, inline, tmpDir, genName);
+
   if (harnessFile) {
     const harnessContent = await readFile(harnessFile, 'utf8');
     const appended = [];
-    for (const inc of includes) appended.push(`        copy   ${copyPath(inc)}`);
+    for (const p of beforePaths) appended.push(`        copy   ${copyPath(p)}`);
+    for (const p of afterPaths)  appended.push(`        copy   ${copyPath(p)}`);
     appended.push(`        copy   ${copyPath(aunitS)}`);
     appended.push(`        copy   ${copyPath(ioS)}`);
     const source  = harnessContent.trimEnd() + '\n' + appended.join('\n') + '\n';
@@ -527,9 +619,8 @@ async function _runGeneratedOrca(config, genName, tmpDir, opts) {
     '',
   );
 
-  for (const inc of includes) {
-    emit(`        copy   ${copyPath(inc)}`);
-  }
+  for (const p of beforePaths) emit(`        copy   ${copyPath(p)}`);
+  for (const p of afterPaths)  emit(`        copy   ${copyPath(p)}`);
   emit(
     `        copy   ${copyPath(aunitS)}`,
     `        copy   ${copyPath(ioS)}`,
@@ -543,43 +634,27 @@ async function _runGeneratedOrca(config, genName, tmpDir, opts) {
 }
 
 // ---------------------------------------------------------------------------
-// Path helpers for Merlin32 generated harnesses
-// ---------------------------------------------------------------------------
-
-// Normalize a user-supplied absolute include path.
-// Handles the URL.pathname format that vitest's `new URL(...).pathname` emits
-// on Windows: '/C:/some/path' → 'C:\...' (leading slash from URL)
-// and the path.join artifact: '\C:\some\path' → 'C:\...' (backslash from join).
-function _normAbsPath(p) {
-  // charCode 47 = '/', 92 = '\'.  Strip leading separator before drive letter.
-  const first = p.charCodeAt(0);
-  if ((first === 47 || first === 92) && /^[A-Za-z]:/.test(p.slice(1))) p = p.slice(1);
-  return resolve(p);
-}
-
-// ---------------------------------------------------------------------------
 // _runGeneratedMerlin32 — generate and run a Merlin32 harness
 // ---------------------------------------------------------------------------
 async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
-  const { harnessFile, call, callMode = 'jsl', includes, registers, memory, captureMemory, allocMemory } = config;
+  const { harnessFile, call, callMode = 'jsl', includes, inline, registers, memory, captureMemory, allocMemory } = config;
 
   const aunitS = resolve(_runnerDir, 'lib', 'aunit.merlin.s');
   const ioS    = resolve(_runnerDir, 'lib', 'io.merlin.s');
-
-  // Normalize include paths (handles '/C:/...' URL.pathname format on Windows).
-  const absIncludes = includes.map(p => _normAbsPath(p));
 
   // Merlin32 resolves PUT paths relative to the primary source file's directory,
   // which is tmpDir (where the generated harness lives).  Use forward-slash
   // relative paths from tmpDir so no drive-letter prefix appears in any path
   // Merlin32's ProDOS layer must parse.
-  const putPath  = (absPath) => relative(tmpDir, absPath).replace(/\\/g, '/');
+  const putPath = (absPath) => relative(tmpDir, absPath).replace(/\\/g, '/');
+
+  const { beforePaths, afterPaths } = await _resolveAllSources(includes, inline, tmpDir, genName);
 
   if (harnessFile) {
     const harnessContent = await readFile(harnessFile, 'utf8');
     const appended = [];
-    for (const absInc of includes.map(p => _normAbsPath(p)))
-      appended.push(`            put   ${putPath(absInc)}`);
+    for (const p of beforePaths) appended.push(`            put   ${putPath(p)}`);
+    for (const p of afterPaths)  appended.push(`            put   ${putPath(p)}`);
     appended.push(`            put   ${putPath(aunitS)}`);
     appended.push(`            put   ${putPath(ioS)}`);
     const source  = harnessContent.trimEnd() + '\n' + appended.join('\n') + '\n';
@@ -689,11 +764,8 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
 
   emit('');
 
-  // PUT includes: user files first, then AUnit library.
-  // Paths are relative from sourceDir (the Merlin32 CWD).
-  for (const absInc of absIncludes) {
-    emit(`            put   ${putPath(absInc)}`);
-  }
+  for (const p of beforePaths) emit(`            put   ${putPath(p)}`);
+  for (const p of afterPaths)  emit(`            put   ${putPath(p)}`);
   emit(
     `            put   ${putPath(aunitS)}`,
     `            put   ${putPath(ioS)}`,
@@ -762,6 +834,7 @@ function _decodeMemory(buf, as, count) {
 export function cpu65816(sharedConfig) {
   const {
     includes      = [],
+    inline        = [],
     assembler     = 'orca',
     keepArtifacts = false,
     trace         = false,
@@ -773,6 +846,7 @@ export function cpu65816(sharedConfig) {
       memory        = [],
       captureMemory = [],
       allocMemory   = [],
+      inline:       perCallInline = [],
       ...perCallOpts
     } = callConfig;
 
@@ -811,7 +885,7 @@ export function cpu65816(sharedConfig) {
     const totalCapture = [...normalizedCapture, ...normalizedAlloc];
 
     const result = await runGeneratedTest(
-      { assembler, includes, call: label, callMode,
+      { assembler, includes, inline: [...inline, ...perCallInline], call: label, callMode,
         registers: { A, X, Y, DP, DBR, SP, P }, memory,
         captureMemory: totalCapture, allocMemory: normalizedAlloc },
       { keepArtifacts, trace, ...perCallOpts }

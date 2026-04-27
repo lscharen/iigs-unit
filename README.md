@@ -158,7 +158,8 @@ describe('ByteToString', () => {
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `assembler` | string | `'orca'` | `'orca'` or `'merlin32'`. |
-| `includes` | string[] | `[]` | Absolute paths to `.s` files containing the function(s) under test. |
+| `includes` | Array | `[]` | Source files to include. Each entry is a `string` (absolute path) or `{ src: string, placement?, order? }` (path with explicit positioning). |
+| `inline` | Array | `[]` | Inline assembly snippets. Each entry is a `string` (literal source) or `{ src: string, placement?, order? }`. |
 | `keepArtifacts` | boolean | `false` | Keep the temp directory after the run (logs its path). |
 | `trace` | boolean | `false` | Pass `--trace-gsos` to iix. |
 
@@ -174,6 +175,13 @@ const r = await jsl('MyFunc', {
   SP:  0x01FF,      // stack pointer
   DBR: 0x02,        // data bank register (8-bit)
   P:   0x30,        // processor status (8-bit)
+
+  // --- per-call inline assembly (merged with builder-level inline) ---
+  inline: [`
+    MockHelper   start
+                 rtl
+                 end
+  `],
 
   // --- existing memory labels to write before the call ---
   memory: [
@@ -216,6 +224,58 @@ The special type `as: 'shr'` captures the full 32 KB Apple IIgs Super Hi-Res scr
 The key in both `r.memory` and `r.images` is the `label` if one is supplied, or the 24-bit address as a lowercase hex string (e.g. `'e12000'`) if only `address` is used or the default SHR address is implied.
 
 **`allocMemory`.** Declares a `ds N` label in the generated harness (zeroed storage), which the function under test can write to. Each entry is automatically appended to the capture list, so results appear in `r.memory` keyed by label alongside any `captureMemory` entries. The same `as`/`count` vs `length` rules apply.
+
+**`inline` (shared and per-call).** Supplies assembly source code as a string directly in the test file rather than on disk. Useful when the function under test needs a small helper, a mock callback, or a lookup table that is too complex for `memory` but too trivial to warrant a separate `.s` file.
+
+Snippets are combined with any object-form entries in `includes` and sorted into a single ordered include list before assembly. Each entry is:
+
+- **`string`** — literal assembly source, placed at the head of the `before` group by default.
+- **`{ src, placement?, order? }`** — literal assembly source with explicit control:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `src` | string | required | Literal assembly source code. |
+| `placement` | `'before'` \| `'after'` | `'before'` | Whether the snippet is placed before or after the `includes` file list. |
+| `order` | number | — | Sort key within the placement group. Omitting it puts `'before'` snippets at the head and `'after'` snippets at the tail; explicit values interleave them with any ordered file entries. |
+
+Entries in `includes` follow the same object form, except `src` is an **absolute file path** rather than literal source. This lets you give a real `.s` file an explicit placement or order alongside inline snippets.
+
+**Final include order** (for both assemblers):
+
+```
+[ 'before' entries, sorted by order (unordered → head) ]
+[ 'after'  entries, sorted by order (unordered → tail) ]
+  aunit.s / aunit.merlin.s
+  io.s    / io.merlin.s
+```
+
+Builder-level `inline` items are merged with per-call `inline` items before sorting; items from the builder appear first within each placement group when order values are equal.
+
+**ORCA/M snippets** must contain complete segment(s) with `start`/`end` wrappers, since each `copy`'d file is assembled as a separate OMF segment:
+
+```javascript
+const { jsl } = cpu65816({
+  inline: [`
+MockCallback   start
+               lda   #$0001    ; return value
+               rtl
+               end
+  `],
+});
+```
+
+**Merlin32 snippets** are joined into the enclosing segment via `put` and must **not** include segment markers (`rel`, `start`, `end`):
+
+```javascript
+const { jsl } = cpu65816({
+  inline: [`
+MockCallback
+               lda   #$0001
+               rtl
+  `],
+  assembler: 'merlin32',
+});
+```
 
 ### `cpu65816` result object
 
@@ -338,7 +398,8 @@ const result = await runGeneratedTest({
 | `assembler` | string | `'orca'` | `'orca'` or `'merlin32'`. |
 | `call` | string | — | Assembly label of the function under test. Required unless `harnessFile` is set. |
 | `harnessFile` | string | — | Absolute path to a custom hand-written harness `.s` file. Mutually exclusive with `call`. The library appends lib includes automatically. |
-| `includes` | string[] | `[]` | Absolute paths to additional source files. Appended before the lib files. |
+| `includes` | Array | `[]` | Source files to include. Each entry is a `string` (absolute path) or `{ src: string, placement?, order? }` (path with explicit positioning). |
+| `inline` | Array | `[]` | Inline assembly snippets merged into the source list alongside `includes`. Each entry is a `string` (literal source) or `{ src: string, placement?, order? }`. See the [inline section](#inline-shared-and-per-call) above for syntax requirements per assembler. |
 | `callMode` | string | `'jsl'` | `'jsl'` or `'jsr'`. Ignored when `harnessFile` is set. |
 | `registers` | object | `{}` | Initial register values. Ignored when `harnessFile` is set. |
 | `memory` | object[] | `[]` | Regions to pre-populate before the call. Ignored when `harnessFile` is set. |
@@ -402,7 +463,8 @@ myBuf   ds     16              ; allocMemory label
 
         end
 
-        copy   C:/absolute/path/to/MyFunction.s
+        copy   C:/absolute/path/to/MyFunction.s  ; includes / inline 'before' entries
+*       copy   <inline 'after' entries would appear here>
         copy   C:/absolute/path/to/aunit/src/lib/aunit.s
         copy   C:/absolute/path/to/aunit/src/lib/io.s
 ```
@@ -446,7 +508,8 @@ Main
 
 myBuf       ds    16                 ; allocMemory label
 
-            put   ../../path/to/MyFunction.s
+            put   ../../path/to/MyFunction.s      ; includes / inline 'before' entries
+*           put   <inline 'after' entries would appear here>
             put   ../../path/to/aunit/src/lib/aunit.merlin.s
             put   ../../path/to/aunit/src/lib/io.merlin.s
 ```
