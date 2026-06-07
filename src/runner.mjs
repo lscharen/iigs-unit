@@ -55,6 +55,26 @@ const execFileP = promisify(execFile);
 // successful run and check for out.dat instead of throwing.
 const IIX_NORMAL_EXIT = 4294967294; // 0xFFFFFFFE = -2 as uint32
 
+// iigs-unit invokes Windows executables (iix.exe, Merlin32.exe) and relies on
+// Windows-format paths throughout.  Running under WSL (Linux Node.js) causes
+// path translation failures because Windows processes cannot resolve Linux
+// /tmp or /mnt/c/... paths passed as command-line arguments.
+// Run the test suite with Windows Node.js (e.g. from PowerShell or cmd.exe).
+if (process.platform === 'linux') {
+  let isWsl = false;
+  try {
+    const v = (await import('node:fs')).readFileSync('/proc/version', 'utf8');
+    isWsl = /microsoft|wsl/i.test(v);
+  } catch { /* not WSL */ }
+  if (isWsl) {
+    throw new Error(
+      'iigs-unit must be run with Windows Node.js, not WSL Linux Node.js.\n' +
+      'Open a PowerShell or cmd.exe prompt, cd to the project directory, and run npm test there.\n' +
+      'The .env file should use Windows paths (e.g. IIX_EXE="C:\\\\Program Files (x86)\\\\GoldenGate\\\\iix.exe").'
+    );
+  }
+}
+
 // Resolve tool paths from env vars.  IIX_EXE and MERLIN32_EXE must be set
 // in the environment (e.g. via a .env file loaded by the test runner config).
 // IMPORTANT: do not use the name GOLDEN_GATE — that variable is read by
@@ -781,6 +801,162 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
 }
 
 // ---------------------------------------------------------------------------
+// Mock stub helpers
+// ---------------------------------------------------------------------------
+
+// Normalize a single mock config entry to a canonical shape.
+// Accepts a plain number (shorthand for returns: { A: N }),
+// or an object with optional keys: returns, record, callType.
+function _normalizeMock(cfg) {
+  if (typeof cfg === 'number') return { returns: { A: cfg }, record: false, callType: 'jsl' };
+  const { returns = {}, record = false, callType = 'jsl' } = cfg;
+  const normalizedReturns = typeof returns === 'number' ? { A: returns } : { ...returns };
+  return { returns: normalizedReturns, record, callType };
+}
+
+// Generate an ORCA/M mock stub segment for one mock.
+//
+// The stub is a standalone 'start'/'end' segment that:
+//   - Optionally captures the caller's incoming registers into _AU_MkRegs
+//     and calls AUnit_RecordCall (when record: true).
+//   - Returns specified register values; unspecified registers pass through.
+//     For recording stubs, pass-through values are explicitly restored from
+//     _AU_MkRegs because AUnit_RecordCall clobbers A and X.
+//   - Returns via RTL (callType 'jsl', default) or RTS (callType 'jsr').
+function _generateOrcaMockStub(label, cfg, mockIndex) {
+  const { returns, record, callType } = cfg;
+  const hex4 = (n) => `$${(n & 0xFFFF).toString(16).padStart(4, '0').toUpperCase()}`;
+  const retInstr = callType === 'jsr' ? 'rts' : 'rtl';
+  // SP adjustment: JSL pushes 3 bytes + our PHP pushes 1 = 4; JSR pushes 2 + PHP pushes 1 = 3.
+  const spAdj = callType === 'jsr' ? 3 : 4;
+
+  const lines = [];
+  const emit = (...s) => lines.push(...s);
+
+  if (record) {
+    emit(
+      `${label}   start`,
+      '            php',
+      '            rep   #$30',
+      '            longa on',
+      '            longi on',
+      '            sta   _AU_MkRegs+0',
+      '            stx   _AU_MkRegs+2',
+      '            sty   _AU_MkRegs+4',
+      '            lda   1,s',
+      '            and   #$00FF',
+      '            sta   _AU_MkRegs+6',
+      '            phd',
+      '            pla',
+      '            sta   _AU_MkRegs+8',
+      `            tsc`,
+      '            clc',
+      `            adc   #${spAdj}`,
+      '            sta   _AU_MkRegs+10',
+      '            sep   #$20',
+      '            phb',
+      '            pla',
+      '            rep   #$20',
+      '            and   #$00FF',
+      '            sta   _AU_MkRegs+12',
+      '            sep   #$20',
+      '            phk',
+      '            pla',
+      '            rep   #$20',
+      '            and   #$00FF',
+      '            sta   _AU_MkRegs+14',
+      `            lda   #${mockIndex}`,
+      '            jsl   AUnit_RecordCall',
+    );
+    // Restore registers that are not overridden (AUnit_RecordCall clobbers A and X).
+    if (returns.A === undefined) emit('            lda   _AU_MkRegs+0');
+    if (returns.X === undefined) emit('            ldx   _AU_MkRegs+2');
+    // Y is not clobbered by AUnit_RecordCall; no restore needed.
+    emit('            plp');
+  } else {
+    emit(
+      `${label}   start`,
+      '            rep   #$30',
+      '            longa on',
+      '            longi on',
+    );
+  }
+
+  if (returns.carry === true)  emit('            sec');
+  if (returns.carry === false) emit('            clc');
+  if (returns.A !== undefined) emit(`            lda   #${hex4(returns.A)}`);
+  if (returns.X !== undefined) emit(`            ldx   #${hex4(returns.X)}`);
+  if (returns.Y !== undefined) emit(`            ldy   #${hex4(returns.Y)}`);
+  emit(`            ${retInstr}`, '            end');
+
+  return lines.join('\n') + '\n';
+}
+
+// Generate a Merlin32 mock stub for one mock.
+//
+// Unlike ORCA/M, Merlin32 inline code shares the enclosing segment, so
+// no start/end wrappers are needed and all library labels are accessible
+// directly (no cross-segment entry export required).
+function _generateMerlinMockStub(label, cfg, mockIndex) {
+  const { returns, record, callType } = cfg;
+  const hex4 = (n) => `$${(n & 0xFFFF).toString(16).padStart(4, '0').toUpperCase()}`;
+  const retInstr = callType === 'jsr' ? 'rts' : 'rtl';
+  const spAdj = callType === 'jsr' ? 3 : 4;
+
+  const lines = [];
+  const emit = (...s) => lines.push(...s);
+
+  if (record) {
+    emit(
+      `${label}`,
+      '            php',
+      '            rep   #$30',
+      '            sta   _AU_MkRegs+0',
+      '            stx   _AU_MkRegs+2',
+      '            sty   _AU_MkRegs+4',
+      '            lda   1,s',
+      '            and   #$00FF',
+      '            sta   _AU_MkRegs+6',
+      '            phd',
+      '            pla',
+      '            sta   _AU_MkRegs+8',
+      '            tsc',
+      '            clc',
+      `            adc   #${spAdj}`,
+      '            sta   _AU_MkRegs+10',
+      '            sep   #$20',
+      '            phb',
+      '            pla',
+      '            rep   #$20',
+      '            and   #$00FF',
+      '            sta   _AU_MkRegs+12',
+      '            sep   #$20',
+      '            phk',
+      '            pla',
+      '            rep   #$20',
+      '            and   #$00FF',
+      '            sta   _AU_MkRegs+14',
+      `            lda   #${mockIndex}`,
+      '            jsl   AUnit_RecordCall',
+    );
+    if (returns.A === undefined) emit('            lda   _AU_MkRegs+0');
+    if (returns.X === undefined) emit('            ldx   _AU_MkRegs+2');
+    emit('            plp');
+  } else {
+    emit(`${label}`, '            rep   #$30');
+  }
+
+  if (returns.carry === true)  emit('            sec');
+  if (returns.carry === false) emit('            clc');
+  if (returns.A !== undefined) emit(`            lda   #${hex4(returns.A)}`);
+  if (returns.X !== undefined) emit(`            ldx   #${hex4(returns.X)}`);
+  if (returns.Y !== undefined) emit(`            ldy   #${hex4(returns.Y)}`);
+  emit(`            ${retInstr}`);
+
+  return lines.join('\n') + '\n';
+}
+
+// ---------------------------------------------------------------------------
 // captureMemory decoding helpers (used by cpu65816)
 // ---------------------------------------------------------------------------
 
@@ -838,6 +1014,7 @@ export function cpu65816(sharedConfig) {
     assembler     = 'orca',
     keepArtifacts = false,
     trace         = false,
+    mocks:        sharedMocks = {},
   } = sharedConfig;
 
   async function _call(callMode, label, callConfig = {}) {
@@ -847,8 +1024,25 @@ export function cpu65816(sharedConfig) {
       captureMemory = [],
       allocMemory   = [],
       inline:       perCallInline = [],
+      mocks:        perCallMocks  = {},
       ...perCallOpts
     } = callConfig;
+
+    // Merge mocks: per-call entries override shared entries by name.
+    const effectiveMocks = { ...sharedMocks, ...perCallMocks };
+    const mockEntries = Object.entries(effectiveMocks).map(([name, raw], idx) =>
+      [name, _normalizeMock(raw), idx]
+    );
+    const mockNames = mockEntries.map(([name]) => name);
+
+    // Generate one inline stub per mock, placed after user includes so they
+    // never shadow real definitions that a user include might provide.
+    const mockInline = mockEntries.map(([mockLabel, cfg, idx]) => ({
+      src: assembler === 'merlin32'
+        ? _generateMerlinMockStub(mockLabel, cfg, idx)
+        : _generateOrcaMockStub(mockLabel, cfg, idx),
+      placement: 'after',
+    }));
 
     // Normalize captureMemory: when 'as' is present, derive 'length' from
     // the element size and count so the harness generator always sees a length.
@@ -885,7 +1079,7 @@ export function cpu65816(sharedConfig) {
     const totalCapture = [...normalizedCapture, ...normalizedAlloc];
 
     const result = await runGeneratedTest(
-      { assembler, includes, inline: [...inline, ...perCallInline], call: label, callMode,
+      { assembler, includes, inline: [...inline, ...perCallInline, ...mockInline], call: label, callMode,
         registers: { A, X, Y, DP, DBR, SP, P }, memory,
         captureMemory: totalCapture, allocMemory: normalizedAlloc },
       { keepArtifacts, trace, ...perCallOpts }
@@ -933,11 +1127,24 @@ export function cpu65816(sharedConfig) {
       }
     }
 
+    // Build r.mocks: group 'C' call records by mock name (only for record: true mocks).
+    const mocksOut = {};
+    for (const [name, cfg] of mockEntries) {
+      if (cfg.record) mocksOut[name] = [];
+    }
+    for (const callRecord of result.calls) {
+      const name = mockNames[callRecord.mockId];
+      if (name !== undefined && Object.hasOwn(mocksOut, name)) {
+        mocksOut[name].push({ ...callRecord.registers });
+      }
+    }
+
     const ret = {
       ...result.registers,
       memory: memOut,
       images: imgOut,
       values: result.values,
+      mocks:  mocksOut,
       raw:    result.raw,
     };
 

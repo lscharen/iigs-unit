@@ -475,6 +475,62 @@ AUnit_Fail    entry
               rtl
 
 *--------------------------------------------------------------
+* AUnit_RecordCall - append 'C' mock call record.
+*
+* Called by a recording mock stub after it has saved the
+* caller's incoming registers to _AU_MkRegs.
+*
+* In (16-bit mode): A = mock index (0-based)
+*
+* 'C' payload (18 bytes):
+*   mockId(2) A(2) X(2) Y(2) P(2) DP(2) SP(2) DBR(2) K(2)
+*
+* Corrupts A, X.
+*--------------------------------------------------------------
+AUnit_RecordCall entry
+              rep   #$30
+              sta   _AU_MkID
+
+              ldx   _AU_WrIdx
+
+* header: 'C' tag as low byte of 16-bit write, then payloadLen
+              lda   #'C'             ; = $0043 in 16-bit mode
+              sta   _AU_Buf+8,x      ; +8='C', +9=$00 (overwritten next)
+              lda   #18
+              sta   _AU_Buf+9,x      ; payloadLen LE16 at +9,+10
+
+* payload: mockId then 8 register words from _AU_MkRegs
+              lda   _AU_MkID
+              sta   _AU_Buf+11,x     ; mockId
+              lda   _AU_MkRegs+0
+              sta   _AU_Buf+13,x     ; A
+              lda   _AU_MkRegs+2
+              sta   _AU_Buf+15,x     ; X
+              lda   _AU_MkRegs+4
+              sta   _AU_Buf+17,x     ; Y
+              lda   _AU_MkRegs+6
+              sta   _AU_Buf+19,x     ; P
+              lda   _AU_MkRegs+8
+              sta   _AU_Buf+21,x     ; DP
+              lda   _AU_MkRegs+10
+              sta   _AU_Buf+23,x     ; SP
+              lda   _AU_MkRegs+12
+              sta   _AU_Buf+25,x     ; DBR
+              lda   _AU_MkRegs+14
+              sta   _AU_Buf+27,x     ; K
+
+* advance WrIdx by 3 (header) + 18 (payload) = 21
+              txa
+              clc
+              adc   #21
+              sta   _AU_WrIdx
+
+              lda   _AU_RecCount
+              inc   a
+              sta   _AU_RecCount
+              rtl
+
+*--------------------------------------------------------------
 * Scratch variables
 *--------------------------------------------------------------
 _AU_SA        ds    2               ; saved A / name address
@@ -493,6 +549,9 @@ _AU_MA2       ds    2               ; dest lo-word scratch for AUnit_AppendMemAt
 _AU_WrIdx     ds    2               ; byte offset into _AU_Buf+8
 _AU_RecCount  ds    2
 _AU_Bank      ds    2               ; program bank captured at AUnit_Init
+_AU_MkRegs    entry                 ; register save area for mock recording stubs
+              ds    16              ; A(2) X(2) Y(2) P(2) DP(2) SP(2) DBR(2) K(2)
+_AU_MkID      ds    2               ; mock index scratch for AUnit_RecordCall
 
 *--------------------------------------------------------------
 * Result buffer (32 KB)

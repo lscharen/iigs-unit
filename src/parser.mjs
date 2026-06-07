@@ -43,6 +43,7 @@ export function parseResult(buf) {
     registers: null,
     memory:    [],
     values:    {},
+    calls:     [],
   };
 
   let offset = 8;
@@ -63,6 +64,9 @@ export function parseResult(buf) {
         break;
       case 'V':
         parseValue(payload, result.values);
+        break;
+      case 'C':
+        result.calls.push(parseCall(payload));
         break;
       default:
         // unknown tag — skip
@@ -93,6 +97,23 @@ function parseMem(payload) {
   const length  = payload.readUInt16LE(3);
   const data    = payload.slice(5, 5 + length);
   return { bank, address, length, data };
+}
+
+function parseCall(payload) {
+  if (payload.length < 18) throw new ParseError('call record too short');
+  return {
+    mockId: payload.readUInt16LE(0),
+    registers: {
+      A:   payload.readUInt16LE(2),
+      X:   payload.readUInt16LE(4),
+      Y:   payload.readUInt16LE(6),
+      P:   payload.readUInt16LE(8)  & 0xFF,
+      DP:  payload.readUInt16LE(10),
+      SP:  payload.readUInt16LE(12),
+      DBR: payload.readUInt16LE(14) & 0xFF,
+      K:   payload.readUInt16LE(16) & 0xFF,
+    },
+  };
 }
 
 function parseValue(payload, target) {
