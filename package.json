@@ -1,6 +1,6 @@
 {
   "name": "iigs-unit",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "65816 assembly unit-testing framework",
   "type": "module",
   "license": "MIT",
