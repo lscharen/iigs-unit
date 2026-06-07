@@ -12,9 +12,23 @@
 * All code assumes REP #$30 (16-bit A and X/Y) is active on
 * entry to each routine, exactly as in the ORCA/M version.
 *
-* MVN uses hardcoded bank $02 because GoldenGate loads S16
-* programs at bank $02.  Both source (result buffer) and
-* destination (caller memory) are in that same bank.
+* Multi-bank design: the library segment may be loaded at a
+* different bank from the test-harness segment.  Every exported
+* function begins with  phb / phk / plb  so that the data bank
+* register (B) equals the program-counter bank (K) — the
+* library's own bank — for the duration of the call.  The
+* caller's B is saved on the stack by PHB and restored by PLB
+* immediately before RTL.
+*
+* Source data passed to AUnit_AppendMem / AUnit_AppendValue is
+* always in the caller's bank (the test-harness bank).  Those
+* functions read the caller's saved B from the stack (1,s after
+* PHB/PHK/PLB) to supply the source-bank byte to the cross-bank
+* copy loop.
+*
+* MVN is not used because source and destination are in different
+* banks.  A byte-by-byte loop via 24-bit long-indirect pointers
+* at bank-0 scratch locations $00F8-$00FE is used instead.
 *
 * This file has no segment wrappers (no REL / start / end).
 * It is a plain textual include; the enclosing master source
@@ -34,10 +48,13 @@
 
 *--------------------------------------------------------------
 * AUnit_Init - stamp header, reset write index and record count.
-* Captures program bank into _AU_Bank for use in savedata call.
+* Captures the library bank into _AU_Bank for savedata.
 * Preserves A, X, Y.
 *--------------------------------------------------------------
-AUnit_Init
+AUnit_Init     ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               pha
               rep   #$30
 
@@ -52,6 +69,7 @@ AUnit_Init
               sta   _AU_WrIdx
               sta   _AU_RecCount
 
+* capture library bank (K) into _AU_Bank for savedata
               sep   #$20
               phk
               pla                    ; pull K byte (8-bit pla)
@@ -60,6 +78,7 @@ AUnit_Init
               sta   _AU_Bank
 
               pla
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
@@ -68,11 +87,19 @@ AUnit_Init
 * Requirements:
 *   REP #$30 active.  Caller did PHP right after the tested
 *   function returned, then rep #$30, then jsl AUnit_CaptureRegs.
-*   Stack: SP+1..3 = our return addr;  SP+4 = saved P byte.
+*
+*   Stack layout on entry (before PHB/PHK/PLB):
+*     SP+1..3 = our return addr;  SP+4 = saved P byte.
+*
+*   After PHB/PHK/PLB one extra byte is on the stack:
+*     SP+1 = saved B;  SP+2..4 = return addr;  SP+5 = saved P.
 *
 * Returns A, X, Y = tested function's output values.
 *--------------------------------------------------------------
-AUnit_CaptureRegs
+AUnit_CaptureRegs ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               rep   #$30
               sta   _AU_SA
               txa
@@ -80,8 +107,8 @@ AUnit_CaptureRegs
               tya
               sta   _AU_SY
 
-* P: stack offset +4 behind our 3-byte return address
-              lda   4,s
+* P: stack offset +5 (phb(1) + return addr(3) + saved P(1))
+              lda   5,s
               and   #$00FF
               sta   _AU_SP
 
@@ -90,26 +117,24 @@ AUnit_CaptureRegs
               pla
               sta   _AU_SDP
 
-* DBR
+* DBR: read caller's B from where PHB saved it (SP+1, after phd/pla restores SP)
               sep   #$20
-              phb
-              pla
+              lda   1,s
               rep   #$20
               and   #$00FF
               sta   _AU_SDBR
 
-* K (program bank)
+* K: read caller's K from the bank byte of our return address (SP+4)
               sep   #$20
-              phk
-              pla
+              lda   4,s
               rep   #$20
               and   #$00FF
               sta   _AU_SK
 
-* SP: undo PHP(1) + JSL here(3) = +4
+* SP: undo PHP(1) + JSL here(3) + PHB(1) = +5
               tsc
               clc
-              adc   #4
+              adc   #5
               sta   _AU_SSP
 
               ldx   _AU_WrIdx
@@ -152,23 +177,33 @@ AUnit_CaptureRegs
               lda   _AU_SA
               ldx   _AU_SX
               ldy   _AU_SY
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
 * AUnit_AppendMem - append 'M' memory snapshot record.
-* Source must reside in the program bank (same as DBR = $02).
+* Source resides in the caller's bank (the test-harness bank).
 *
-* In (16-bit mode, DBR = program bank):
+* In (16-bit mode):
 *   A = source address (low word)
 *   X = byte count (1..32700)
 *
 * Corrupts A, X, Y.
 *--------------------------------------------------------------
-AUnit_AppendMem
+AUnit_AppendMem ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               rep   #$30
               sta   _AU_MA           ; source address
               txa
               sta   _AU_ML           ; byte count
+
+* save caller's bank immediately (1,s = B saved by PHB at entry)
+              sep   #$20
+              lda   1,s
+              sta   _AU_MB           ; source bank = caller's bank
+              rep   #$20
 
 * payload length = 5 (bank+addr+len) + byteCount
               txa
@@ -185,7 +220,7 @@ AUnit_AppendMem
               sta   _AU_Buf+9,x
 
 * mem-record header: bank(1) addrLo(2) length(2)
-              lda   _AU_Bank
+              lda   _AU_MB           ; caller's bank (source bank)
               sta   _AU_Buf+11,x
               lda   _AU_MA
               sta   _AU_Buf+12,x
@@ -201,31 +236,56 @@ AUnit_AppendMem
               lda   _AU_ML
               beq   _AU_AppMDone
 
-* MVN $02->$02: A=count-1, X=src, Y=dst
-              dec   a
-              sta   _AU_MT
-
-              ldx   _AU_MA           ; source address
-
-* dst = _AU_Buf+8 + WrIdx
+* compute dest address = _AU_Buf+8+WrIdx (library bank)
               lda   _AU_WrIdx
               clc
               adc   #_AU_Buf+8
-              tay
+              sta   _AU_MA2
 
-* advance WrIdx BEFORE mvn clobbers registers
+* advance WrIdx before copy
               lda   _AU_WrIdx
               clc
               adc   _AU_ML
               sta   _AU_WrIdx
 
-              lda   _AU_MT           ; count-1
-              mvn   $02,$02
+* cross-bank byte copy via 24-bit long-indirect pointers in bank-0 scratch
+              phd
+              lda   #0
+              tcd               ; DP = 0 for [dp],y long-indirect
+
+              lda   _AU_MA
+              sta   >$0000F8         ; source lo 16
+              sep   #$20
+              lda   _AU_MB
+              sta   >$0000FA         ; source bank
+              rep   #$20
+
+              lda   _AU_MA2
+              sta   >$0000FC         ; dest lo 16
+              sep   #$20
+              phk
+              pla               ; K = library bank = dest bank
+              sta   >$0000FE
+              rep   #$20
+
+              lda   _AU_ML
+              dec   a           ; count-1
+              tay               ; Y = loop counter
+_AU_AppMCopy
+              sep   #$20
+              lda   [$F8],y     ; read from source bank
+              sta   [$FC],y     ; write to library bank
+              rep   #$20
+              dey
+              bpl   _AU_AppMCopy
+
+              pld               ; restore DP
 
 _AU_AppMDone
               lda   _AU_RecCount
               inc   a
               sta   _AU_RecCount
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
@@ -243,7 +303,10 @@ _AU_AppMDone
 *
 * Corrupts A, X, Y.
 *--------------------------------------------------------------
-AUnit_AppendMemAt
+AUnit_AppendMemAt ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               rep   #$30
               sta   _AU_MA
               txa
@@ -324,19 +387,23 @@ _AU_AppMAtDone
               lda   _AU_RecCount
               inc   a
               sta   _AU_RecCount
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
 * AUnit_AppendValue - append 'V' named 16-bit value record.
 *
-* In (16-bit mode, DBR = program bank):
+* In (16-bit mode):
 *   A = value
-*   X = address of name string in program bank (not null-terminated)
+*   X = address of name string in caller's bank (not null-terminated)
 *   Y = name length in bytes
 *
 * Corrupts A, X, Y.
 *--------------------------------------------------------------
-AUnit_AppendValue
+AUnit_AppendValue ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               rep   #$30
               sta   _AU_MA          ; value
               txa
@@ -344,7 +411,15 @@ AUnit_AppendValue
               tya
               sta   _AU_ML          ; name length
 
+* save caller's bank immediately (1,s = B saved by PHB at entry)
+              sep   #$20
+              lda   1,s
+              sta   _AU_MB          ; source bank = caller's bank
+              rep   #$20
+
 * payload = 1 (nameLen) + nameLen + 2 (value)
+* A was clobbered by the 8-bit bank-byte load above; reload from _AU_ML
+              lda   _AU_ML
               clc
               adc   #3
               sta   _AU_MT
@@ -370,24 +445,48 @@ AUnit_AppendValue
               lda   _AU_ML
               beq   _AU_AppVSkip
 
-* MVN for name bytes
-              dec   a
-              sta   _AU_MT
-
-              ldx   _AU_SA           ; source = name address
-
+* cross-bank byte copy of name string (source in caller's bank)
               lda   _AU_WrIdx
               clc
               adc   #_AU_Buf+8
-              tay
+              sta   _AU_MA2          ; dest lo 16
 
               lda   _AU_WrIdx
               clc
               adc   _AU_ML
-              sta   _AU_WrIdx        ; advance before MVN
+              sta   _AU_WrIdx        ; advance WrIdx before copy
 
-              lda   _AU_MT
-              mvn   $02,$02
+              phd
+              lda   #0
+              tcd               ; DP = 0
+
+              lda   _AU_SA
+              sta   >$0000F8         ; source lo 16 (name address)
+              sep   #$20
+              lda   _AU_MB
+              sta   >$0000FA         ; source bank = caller's bank
+              rep   #$20
+
+              lda   _AU_MA2
+              sta   >$0000FC         ; dest lo 16
+              sep   #$20
+              phk
+              pla               ; K = library bank = dest bank
+              sta   >$0000FE
+              rep   #$20
+
+              lda   _AU_ML
+              dec   a           ; count-1
+              tay
+_AU_AppVCopy
+              sep   #$20
+              lda   [$F8],y
+              sta   [$FC],y
+              rep   #$20
+              dey
+              bpl   _AU_AppVCopy
+
+              pld
 
 _AU_AppVSkip  anop
 * write value word at current WrIdx
@@ -403,13 +502,17 @@ _AU_AppVSkip  anop
               lda   _AU_RecCount
               inc   a
               sta   _AU_RecCount
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
 * AUnit_WriteResults - finalize and write out.dat.
 * Returns carry set on GS/OS error.
 *--------------------------------------------------------------
-AUnit_WriteResults
+AUnit_WriteResults ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               rep   #$30
 
               lda   _AU_RecCount
@@ -422,20 +525,25 @@ AUnit_WriteResults
               tay                    ; Y = byte count
 
               lda   #_AU_Buf         ; low 16 bits of buffer addr
-              ldx   _AU_Bank         ; program bank captured at Init
+              ldx   _AU_Bank         ; library bank captured at Init
               jsl   savedata
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
 * AUnit_Fail - set error status and write results.
 * In (16-bit mode): A = error code 1..255
 *--------------------------------------------------------------
-AUnit_Fail
+AUnit_Fail     ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               and   #$00FF
               sep   #$20
               sta   _AU_Buf+5        ; status byte (8-bit store)
               rep   #$20
               jsl   AUnit_WriteResults
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
@@ -451,7 +559,10 @@ AUnit_Fail
 *
 * Corrupts A, X.
 *--------------------------------------------------------------
-AUnit_RecordCall
+AUnit_RecordCall ENT
+              phb
+              phk
+              plb               ; DBR = library bank
               rep   #$30
               sta   _AU_MkID
 
@@ -492,6 +603,7 @@ AUnit_RecordCall
               lda   _AU_RecCount
               inc   a
               sta   _AU_RecCount
+              plb               ; restore caller's DBR
               rtl
 
 *--------------------------------------------------------------
@@ -508,15 +620,16 @@ _AU_SK        ds    2
 _AU_MA        ds    2                ; address or value scratch
 _AU_ML        ds    2                ; length scratch
 _AU_MT        ds    2                ; payload length / temp
-_AU_MB        ds    2                ; source bank for AUnit_AppendMemAt
-_AU_MA2       ds    2                ; dest lo-word scratch for AUnit_AppendMemAt
+_AU_MB        ds    2                ; source bank scratch
+_AU_MA2       ds    2                ; dest lo-word scratch
 _AU_WrIdx     ds    2                ; byte offset into _AU_Buf+8
 _AU_RecCount  ds    2
-_AU_Bank      ds    2                ; program bank captured at AUnit_Init
-_AU_MkRegs    ds    16              ; register save area for mock stubs: A X Y P DP SP DBR K
-_AU_MkID      ds    2               ; mock index scratch for AUnit_RecordCall
+_AU_Bank      ds    2                ; library bank captured at AUnit_Init
+_AU_MkRegs    ENT
+              ds    16               ; register save area for mock stubs: A X Y P DP SP DBR K
+_AU_MkID      ds    2                ; mock index scratch for AUnit_RecordCall
 
 *--------------------------------------------------------------
-* Result buffer (32 KB)
+* Result buffer (40 KB — large enough for a full SHR capture)
 *--------------------------------------------------------------
-_AU_Buf       ds    40960            ; 40 KB — large enough for a full SHR capture
+_AU_Buf       ds    40960

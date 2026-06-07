@@ -9,6 +9,9 @@
 *
 * Assumes native mode with 16-bit A and X/Y (REP #$30).
 *
+* copydata -- copy data between banks using the same
+*             register parameters as MVN/MVP (A=byte count, X/Y=source/dest addresses)
+*
 * loaddata -- Load a file into a memory buffer
 *   In:  A = low 16 bits of destination address
 *        X = bank byte of destination (as 16-bit word, e.g. $0002)
@@ -22,6 +25,15 @@
 *   Out: carry clear = success, carry set = GS/OS error in A
 *--------------------------------------------------------------
 
+*--------------------------------------------------------------
+* copydata
+*--------------------------------------------------------------
+copydata
+              phd
+              
+
+              pld
+              rtl
 *--------------------------------------------------------------
 * loaddata
 *--------------------------------------------------------------

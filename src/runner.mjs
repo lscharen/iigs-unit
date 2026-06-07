@@ -158,12 +158,21 @@ async function _resolveAllSources(includes, inlineItems, tmpDir, genName) {
       : { placement: item.placement ?? 'before', order: item.order, _src: item.src }
   );
 
-  const all    = [...fromIncludes, ...fromInline];
-  const before = all.filter(i => (i.placement ?? 'before') === 'before');
-  const after  = all.filter(i => i.placement === 'after');
+  // Inline items are kept separate from file includes so that placement semantics
+  // work as documented: inline 'before' items precede the user includes, and
+  // inline 'after' items follow them.  Within each inline group, items are
+  // sorted by their explicit `order` value; the file includes preserve their
+  // original order (stable insert between the two inline groups).
+  const inlineBefore = fromInline.filter(i => (i.placement ?? 'before') === 'before');
+  const inlineAfter  = fromInline.filter(i => i.placement === 'after');
+  const inclBefore   = fromIncludes.filter(i => (i.placement ?? 'before') === 'before');
+  const inclAfter    = fromIncludes.filter(i => i.placement === 'after');
 
-  before.sort((a, b) => (a.order ?? -Infinity) - (b.order ?? -Infinity));
-  after.sort( (a, b) => (a.order ??  Infinity) - (b.order ??  Infinity));
+  inlineBefore.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  inlineAfter.sort( (a, b) => (a.order ?? 0) - (b.order ?? 0));
+
+  const before = [...inlineBefore, ...inclBefore];
+  const after  = [...inclAfter,   ...inlineAfter];
 
   const writePaths = async (items, prefix) => {
     const paths = [];
@@ -298,14 +307,32 @@ async function _runTestMerlin32(absSource, sourceDir, tmpDir, opts = {}) {
   const linkPath = join(tmpDir, `_link_${rawBase}.s`);
   const outPath  = join(tmpDir, outFile);
 
-  // Generate a minimal Merlin32 link file.  DSK is a bare filename so Merlin32
-  // resolves it relative to the link file (in tmpDir) without validating any
-  // intermediate Windows path components as ProDOS names.
+  // Segment 2: AUnit runtime in its own segment so the test segment and the
+  // AUnit capture buffer can each use the full 64KB-per-segment limit.
+  const aunitS      = resolve(_runnerDir, 'lib', 'aunit.merlin.s');
+  const ioS         = resolve(_runnerDir, 'lib', 'io.merlin.s');
+  const putRel      = (abs) => relative(tmpDir, abs).replace(/\\/g, '/');
+  const aunitSegPath = join(tmpDir, `_au_${rawBase}.s`);
+  const aunitSegSrc = [
+    '* AUnit runtime segment — do not edit',
+    '            rel',
+    '            mx    %00',
+    '',
+    `            put   ${putRel(aunitS)}`,
+    `            put   ${putRel(ioS)}`,
+  ].join('\n') + '\n';
+  await writeFile(aunitSegPath, aunitSegSrc, 'utf8');
+
+  // Link file: two segments — test code first, AUnit runtime second.
+  // DSK is a bare filename so Merlin32 resolves it relative to the link file
+  // (in tmpDir) without validating intermediate Windows path components as
+  // ProDOS names.
   const linkSource = [
     '* Auto-generated AUnit link file — do not edit',
     '            TYP   S16',
     `            DSK   ${exeName}`,
     `            ASM   ${absSource}`,
+    `            ASM   ${aunitSegPath}`,
   ].join('\n') + '\n';
 
   await writeFile(linkPath, linkSource, 'utf8');
@@ -686,7 +713,7 @@ async function _runGeneratedOrca(config, genName, tmpDir, opts) {
       `        lda    #${data.length - 1}`,
       `        ldx    #_AUSetup${i}`,
       `        ldy    #${addrExpr(item.label, offset)}`,
-      `        mvn    $020000,$020000`,
+      `        mvn    ${item.label},_AUSetup${i}`,
       '',
     );
   });
@@ -776,9 +803,6 @@ async function _runGeneratedOrca(config, genName, tmpDir, opts) {
 async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
   const { harnessFile, call, callMode = 'jsl', includes, inline, registers, memory, captureMemory, allocMemory } = config;
 
-  const aunitS = resolve(_runnerDir, 'lib', 'aunit.merlin.s');
-  const ioS    = resolve(_runnerDir, 'lib', 'io.merlin.s');
-
   // Merlin32 resolves PUT paths relative to the primary source file's directory,
   // which is tmpDir (where the generated harness lives).  Use forward-slash
   // relative paths from tmpDir so no drive-letter prefix appears in any path
@@ -792,9 +816,23 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
     const appended = [];
     for (const p of beforePaths) appended.push(`            put   ${putPath(p)}`);
     for (const p of afterPaths)  appended.push(`            put   ${putPath(p)}`);
-    appended.push(`            put   ${putPath(aunitS)}`);
-    appended.push(`            put   ${putPath(ioS)}`);
-    const source  = harnessContent.trimEnd() + '\n' + appended.join('\n') + '\n';
+    // Auto-inject EXT declarations after the REL directive so the harness can
+    // reference AUnit_* symbols from the runtime segment without needing to
+    // declare them manually.
+    const extBlock = [
+      '            ext   AUnit_Init',
+      '            ext   AUnit_CaptureRegs',
+      '            ext   AUnit_AppendMem',
+      '            ext   AUnit_AppendMemAt',
+      '            ext   AUnit_AppendValue',
+      '            ext   AUnit_WriteResults',
+      '            ext   AUnit_Fail',
+      '            ext   AUnit_RecordCall',
+      '            ext   _AU_MkRegs',
+    ].join('\n');
+    const source  = harnessContent.trimEnd()
+      .replace(/^(\s*rel\b[^\n]*)/im, `$1\n${extBlock}`)
+      + '\n' + appended.join('\n') + '\n';
     const genPath = join(tmpDir, genName + '.s');
     await writeFile(genPath, source, 'utf8');
     return await _runTestMerlin32(genPath, tmpDir, tmpDir, opts);
@@ -812,6 +850,17 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
     '',
     '            rel                      ; relocatable OMF segment',
     '            mx    %00                ; 16-bit A and X/Y',
+    '',
+    '* External references — AUnit runtime lives in its own segment below.',
+    '            ext   AUnit_Init',
+    '            ext   AUnit_CaptureRegs',
+    '            ext   AUnit_AppendMem',
+    '            ext   AUnit_AppendMemAt',
+    '            ext   AUnit_AppendValue',
+    '            ext   AUnit_WriteResults',
+    '            ext   AUnit_Fail',
+    '            ext   AUnit_RecordCall',
+    '            ext   _AU_MkRegs',
     '',
     'Main',
     '            clc',
@@ -836,7 +885,7 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
       `            lda   #${data.length - 1}`,
       `            ldx   #_AUSetup${i}`,
       `            ldy   #${addrExpr(item.label, offset)}`,
-      `            mvn   $02,$02`,
+      `            mvn   ^${item.label},^_AUSetup${i}`,
       '',
     );
   });
@@ -903,10 +952,6 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
 
   for (const p of beforePaths) emit(`            put   ${putPath(p)}`);
   for (const p of afterPaths)  emit(`            put   ${putPath(p)}`);
-  emit(
-    `            put   ${putPath(aunitS)}`,
-    `            put   ${putPath(ioS)}`,
-  );
 
   const source  = lines.join('\n') + '\n';
   const genPath = join(tmpDir, genName + '.s');
@@ -914,6 +959,7 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
 
   // sourceDir = tmpDir: Merlin32 resolves PUT paths relative to the primary
   // source file directory (genPath's dir = tmpDir), so cwd = tmpDir is correct.
+  // _runTestMerlin32 generates the AUnit runtime as a second segment automatically.
   return await _runTestMerlin32(genPath, tmpDir, tmpDir, opts);
 }
 
@@ -1024,40 +1070,50 @@ function _generateMerlinMockStub(label, cfg, mockIndex) {
   const emit = (...s) => lines.push(...s);
 
   if (record) {
+    // _AU_MkRegs is in the library bank; stubs run in the test bank.
+    // STA supports absolute-long (>); STX/STY do not, so we push then pull into A.
     emit(
       `${label}`,
       '            php',
       '            rep   #$30',
-      '            sta   _AU_MkRegs+0',
-      '            stx   _AU_MkRegs+2',
-      '            sty   _AU_MkRegs+4',
-      '            lda   1,s',
+      '            sta   >_AU_MkRegs+0',   // A
+      '            phx',                    // X — no STX long mode
+      '            pla',
+      '            sta   >_AU_MkRegs+2',
+      '            phy',                    // Y — no STY long mode
+      '            pla',
+      '            sta   >_AU_MkRegs+4',
+      '            lda   1,s',              // P (PHX/PLA and PHY/PLA are stack-neutral)
       '            and   #$00FF',
-      '            sta   _AU_MkRegs+6',
+      '            sta   >_AU_MkRegs+6',
       '            phd',
       '            pla',
-      '            sta   _AU_MkRegs+8',
+      '            sta   >_AU_MkRegs+8',
       '            tsc',
       '            clc',
       `            adc   #${spAdj}`,
-      '            sta   _AU_MkRegs+10',
+      '            sta   >_AU_MkRegs+10',
       '            sep   #$20',
       '            phb',
       '            pla',
       '            rep   #$20',
       '            and   #$00FF',
-      '            sta   _AU_MkRegs+12',
+      '            sta   >_AU_MkRegs+12',
       '            sep   #$20',
       '            phk',
       '            pla',
       '            rep   #$20',
       '            and   #$00FF',
-      '            sta   _AU_MkRegs+14',
+      '            sta   >_AU_MkRegs+14',
       `            lda   #${mockIndex}`,
       '            jsl   AUnit_RecordCall',
     );
-    if (returns.A === undefined) emit('            lda   _AU_MkRegs+0');
-    if (returns.X === undefined) emit('            ldx   _AU_MkRegs+2');
+    // Restore X first (via LDA+TAX, which clobbers A), then restore A.
+    if (returns.X === undefined) {
+      emit('            lda   >_AU_MkRegs+2');
+      emit('            tax');
+    }
+    if (returns.A === undefined) emit('            lda   >_AU_MkRegs+0');
     emit('            plp');
   } else {
     emit(`${label}`, '            rep   #$30');
@@ -1236,9 +1292,6 @@ async function _runSequenceOrca(config, genName, tmpDir, opts) {
 // ---------------------------------------------------------------------------
 async function _runSequenceMerlin32(config, genName, tmpDir, opts) {
   const { steps, captures, allocMemory, mockEntries, includes, inline } = config;
-
-  const aunitS  = resolve(_runnerDir, 'lib', 'aunit.merlin.s');
-  const ioS     = resolve(_runnerDir, 'lib', 'io.merlin.s');
   const putPath = absPath => relative(tmpDir, absPath).replace(/\\/g, '/');
 
   const mockInline = mockEntries.map(([mockLabel, cfg, idx]) => ({
@@ -1258,6 +1311,17 @@ async function _runSequenceMerlin32(config, genName, tmpDir, opts) {
     '',
     '            rel                      ; relocatable OMF segment',
     '            mx    %00                ; 16-bit A and X/Y',
+    '',
+    '* External references — AUnit runtime lives in its own segment below.',
+    '            ext   AUnit_Init',
+    '            ext   AUnit_CaptureRegs',
+    '            ext   AUnit_AppendMem',
+    '            ext   AUnit_AppendMemAt',
+    '            ext   AUnit_AppendValue',
+    '            ext   AUnit_WriteResults',
+    '            ext   AUnit_Fail',
+    '            ext   AUnit_RecordCall',
+    '            ext   _AU_MkRegs',
     '',
     'Main',
     '            clc',
@@ -1340,15 +1404,12 @@ async function _runSequenceMerlin32(config, genName, tmpDir, opts) {
 
   for (const p of beforePaths) emit(`            put   ${putPath(p)}`);
   for (const p of afterPaths)  emit(`            put   ${putPath(p)}`);
-  emit(
-    `            put   ${putPath(aunitS)}`,
-    `            put   ${putPath(ioS)}`,
-  );
 
   const source  = lines.join('\n') + '\n';
   const genPath = join(tmpDir, genName + '.s');
   await writeFile(genPath, source, 'utf8');
 
+  // _runTestMerlin32 generates the AUnit runtime as a second segment automatically.
   return await _runTestMerlin32(genPath, tmpDir, tmpDir, opts);
 }
 

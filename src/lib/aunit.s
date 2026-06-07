@@ -225,7 +225,7 @@ AUnit_AppendMem entry
               lda   _AU_ML
               beq   _AU_AppMDone
 
-* MVN $02->$02: A=count-1, X=src, Y=dst
+* MVN: dest bank = bank of _AU_Buf, src bank = bank of _AU_MA (both $02)
               dec   a
               sta   _AU_MT          ; count-1
 
@@ -244,7 +244,7 @@ AUnit_AppendMem entry
               sta   _AU_WrIdx
 
               lda   _AU_MT          ; count-1
-              mvn   $020000,$020000
+              mvn   _AU_Buf,_AU_Buf
 
 _AU_AppMDone  lda   _AU_RecCount
               inc   a
@@ -423,7 +423,7 @@ AUnit_AppendValue entry
               sta   _AU_WrIdx       ; advance before MVN
 
               lda   _AU_MT
-              mvn   $020000,$020000
+              mvn   _AU_Buf,_AU_Buf
 
 _AU_AppVSkip  anop
 * write value word at current WrIdx
