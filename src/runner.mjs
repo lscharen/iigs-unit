@@ -50,6 +50,23 @@ import { parseResult }                       from './parser.mjs';
 
 const execFileP = promisify(execFile);
 
+// Retry wrapper for temp-directory deletion.
+// On Windows, AV software or the OS can briefly hold file handles on the
+// freshly-written artifacts (exe, out.dat) after the child process exits,
+// causing rm() to fail with ENOTEMPTY even with recursive:true.  Three
+// retries with linear backoff cover all practical cases without slowing tests.
+async function _rmRetry(dir, retries = 3, baseMs = 100) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (attempt === retries || !['ENOTEMPTY', 'EBUSY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+      await new Promise(r => setTimeout(r, baseMs * (attempt + 1)));
+    }
+  }
+}
+
 // GoldenGate exits with this code when a program terminates via the normal
 // BRK #0 at ff/ff01 (the launcher's return address trap).  Treat it as a
 // successful run and check for out.dat instead of throwing.
@@ -440,7 +457,7 @@ export async function runGeneratedTest(config, opts = {}) {
     if (keepArtifacts) {
       console.log(`[aunit] artifacts kept in: ${tmpDir}`);
     } else {
-      await rm(tmpDir, { recursive: true, force: true });
+      await _rmRetry(tmpDir);
     }
   }
 }
@@ -503,6 +520,106 @@ function _emitRegSetup(registers, indent, emit, assembler = 'orca') {
   if (A !== undefined) emit(`${i}lda   #${regVal(A)}`);
 
   emit('');
+}
+
+// ---------------------------------------------------------------------------
+// _emitMxTransition — emit sep/rep and assembler directives to change the
+// M/X processor flags between two mx states.
+//
+// mx encoding:  bit 1 = M flag (0 = 16-bit A,   1 = 8-bit A)
+//               bit 0 = X flag (0 = 16-bit X/Y, 1 = 8-bit X/Y)
+//
+// When `from === to` nothing is emitted.  The caller is responsible for
+// ensuring the runtime state matches `from` before calling this.
+// ---------------------------------------------------------------------------
+function _emitMxTransition(from, to, indent, emit, assembler) {
+  if (from === to) return;
+  const fromM = (from >> 1) & 1, fromX = from & 1;
+  const toM   = (to   >> 1) & 1, toX   = to   & 1;
+  let sepMask = 0, repMask = 0;
+  if ( toM && !fromM) sepMask |= 0x20;
+  if ( toX && !fromX) sepMask |= 0x10;
+  if (!toM &&  fromM) repMask |= 0x20;
+  if (!toX &&  fromX) repMask |= 0x10;
+  const hex2 = n => `$${n.toString(16).padStart(2, '0').toUpperCase()}`;
+  if (sepMask) {
+    emit(`${indent}sep   #${hex2(sepMask)}`);
+    if (assembler === 'orca') {
+      if (sepMask & 0x20) emit(`${indent}longa off`);
+      if (sepMask & 0x10) emit(`${indent}longi off`);
+    }
+  }
+  if (repMask) {
+    emit(`${indent}rep   #${hex2(repMask)}`);
+    if (assembler === 'orca') {
+      if (repMask & 0x20) emit(`${indent}longa on`);
+      if (repMask & 0x10) emit(`${indent}longi on`);
+    }
+  }
+  if (assembler === 'merlin32') {
+    emit(`${indent}mx    %${to.toString(2).padStart(2, '0')}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// _emitSequenceStep — emit assembly for one sequence builder step.
+//
+// Handles mx mode transitions and register setup for .jsl()/.jsr() steps,
+// and verbatim emission for .inline() steps.
+//
+// Returns the new lastMx (the runtime mode after this step completes).
+//
+// Register loads always happen in 16-bit mode (rep #$30), then the mx
+// transition to the target mode is emitted after the loads but before the
+// call.  This keeps _emitRegSetup unchanged and avoids immediate-size issues
+// with 8-bit A register loads.
+//
+// Target mx resolution:
+//   - If step specifies P: plp sets the mode; target is derived from P bits.
+//   - If step specifies mx: that is the target.
+//   - Otherwise: inherit lastMx (mode flows through).
+// ---------------------------------------------------------------------------
+function _emitSequenceStep(step, lastMx, indent, emit, assembler) {
+  const { type, label, cfg, src, opts } = step;
+
+  if (type === 'inline') {
+    const lines = typeof src === 'string' ? src.split('\n') : [src];
+    for (const line of lines) emit(line);
+    return (opts && opts.mx !== undefined) ? opts.mx : lastMx;
+  }
+
+  // jsl or jsr step
+  const { A, X, Y, DP, DBR, SP, P, mx } = cfg ?? {};
+  const hasRegs = [A, X, Y, DP, DBR, SP, P].some(v => v !== undefined);
+
+  // Determine the mx state that will be active when the call executes.
+  // If P is specified, plp sets M and X from P's bits; derive target from them.
+  let targetMx;
+  if (P !== undefined) {
+    targetMx = (((P >> 5) & 1) << 1) | ((P >> 4) & 1);
+  } else {
+    targetMx = mx !== undefined ? mx : lastMx;
+  }
+
+  if (hasRegs) {
+    // Always perform register loads in 16-bit mode.
+    if (lastMx !== 0) _emitMxTransition(lastMx, 0, indent, emit, assembler);
+    _emitRegSetup({ A, X, Y, DP, DBR, SP, P }, indent, emit, assembler);
+    // plp (below) will set the mode when P is specified; otherwise apply
+    // the target mx transition after the loads.
+    if (P === undefined && targetMx !== 0) {
+      _emitMxTransition(0, targetMx, indent, emit, assembler);
+    }
+  } else if (targetMx !== lastMx) {
+    _emitMxTransition(lastMx, targetMx, indent, emit, assembler);
+  }
+
+  if (DBR !== undefined) emit(`${indent}plb`);
+  if (P   !== undefined) emit(`${indent}plp`);
+  emit(`${indent}${type}   ${label}`);
+  emit('');
+
+  return targetMx;
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +1105,276 @@ function _decodeMemory(buf, as, count) {
 }
 
 // ---------------------------------------------------------------------------
+// _runSequenceOrca — generate and run an ORCA/M sequence harness
+// ---------------------------------------------------------------------------
+async function _runSequenceOrca(config, genName, tmpDir, opts) {
+  const { steps, captures, allocMemory, mockEntries, includes, inline } = config;
+
+  const aunitS  = join(_runnerDir, 'lib', 'aunit.s');
+  const ioS     = join(_runnerDir, 'lib', 'io.s');
+  const copyPath = p => p.replace(/\\/g, '/');
+
+  const mockInline = mockEntries.map(([mockLabel, cfg, idx]) => ({
+    src: _generateOrcaMockStub(mockLabel, cfg, idx),
+    placement: 'after',
+  }));
+
+  const { beforePaths, afterPaths } = await _resolveAllSources(
+    includes, [...inline, ...mockInline], tmpDir, genName
+  );
+
+  const lines = [];
+  const emit  = (...strs) => lines.push(...strs);
+
+  emit(
+    '* Auto-generated AUnit sequence harness — do not edit',
+    '',
+    '        org    $020000',
+    'Main    start',
+    '',
+    '        clc',
+    '        xce                    ; native mode',
+    '        rep    #$30            ; 16-bit A and X/Y',
+    '        longa  on',
+    '        longi  on',
+    '',
+    '        phk',
+    '        plb                    ; DBR = program bank ($02)',
+    '',
+    '        jsl    AUnit_Init',
+    '',
+  );
+
+  let lastMx = 0;
+  steps.forEach((step, i) => {
+    const { type, label } = step;
+    emit(`* --- step ${i}: ${type}${label ? ' ' + label : ''} ---`);
+    lastMx = _emitSequenceStep(step, lastMx, '        ', emit, 'orca');
+  });
+
+  emit('* --- capture registers (end of sequence) ---');
+  emit('        php');
+  if (lastMx !== 0) {
+    emit('        rep    #$30');
+    emit('        longa  on');
+    emit('        longi  on');
+  }
+  emit('        jsl    AUnit_CaptureRegs');
+  emit('');
+
+  const addrExpr = (label, offset = 0) => offset === 0 ? label : `${label}+${offset}`;
+
+  captures.forEach((item, i) => {
+    if (item.address !== undefined) {
+      const bank  = (item.address >>> 16) & 0xFF;
+      const lo    = item.address & 0xFFFF;
+      const bankS = `$${bank.toString(16).padStart(2, '0').toUpperCase()}`;
+      const loS   = `$${lo.toString(16).padStart(4, '0').toUpperCase()}`;
+      emit(
+        `* --- capture memory ${i}: ${bankS}/${loS.slice(1)} (${item.length} bytes) ---`,
+        `        lda    #${loS}`,
+        `        ldx    #${item.length}`,
+        `        ldy    #${bankS}`,
+        '        jsl    AUnit_AppendMemAt',
+        '',
+      );
+    } else {
+      const offset = item.offset ?? 0;
+      emit(
+        `* --- capture memory ${i}: ${addrExpr(item.label, offset)} (${item.length} bytes) ---`,
+        `        lda    #${addrExpr(item.label, offset)}`,
+        `        ldx    #${item.length}`,
+        '        jsl    AUnit_AppendMem',
+        '',
+      );
+    }
+  });
+
+  allocMemory.forEach((item, i) => {
+    const captureIdx = captures.length + i;
+    emit(
+      `* --- capture alloc ${captureIdx}: ${item.label} (${item.length} bytes) ---`,
+      `        lda    #${item.label}`,
+      `        ldx    #${item.length}`,
+      '        jsl    AUnit_AppendMem',
+      '',
+    );
+  });
+
+  emit(
+    '        jsl    AUnit_WriteResults',
+    '        rtl',
+    '',
+  );
+
+  allocMemory.forEach(item => {
+    emit(`${item.label}    ds    ${item.length}`);
+  });
+
+  emit(
+    '',
+    '        end',
+    '',
+  );
+
+  for (const p of beforePaths) emit(`        copy   ${copyPath(p)}`);
+  for (const p of afterPaths)  emit(`        copy   ${copyPath(p)}`);
+  emit(
+    `        copy   ${copyPath(aunitS)}`,
+    `        copy   ${copyPath(ioS)}`,
+  );
+
+  const source  = lines.join('\n') + '\n';
+  const genPath = join(tmpDir, genName + '.s');
+  await writeFile(genPath, source, 'utf8');
+
+  return await _runTest(genPath, tmpDir, tmpDir, opts);
+}
+
+// ---------------------------------------------------------------------------
+// _runSequenceMerlin32 — generate and run a Merlin32 sequence harness
+// ---------------------------------------------------------------------------
+async function _runSequenceMerlin32(config, genName, tmpDir, opts) {
+  const { steps, captures, allocMemory, mockEntries, includes, inline } = config;
+
+  const aunitS  = resolve(_runnerDir, 'lib', 'aunit.merlin.s');
+  const ioS     = resolve(_runnerDir, 'lib', 'io.merlin.s');
+  const putPath = absPath => relative(tmpDir, absPath).replace(/\\/g, '/');
+
+  const mockInline = mockEntries.map(([mockLabel, cfg, idx]) => ({
+    src: _generateMerlinMockStub(mockLabel, cfg, idx),
+    placement: 'after',
+  }));
+
+  const { beforePaths, afterPaths } = await _resolveAllSources(
+    includes, [...inline, ...mockInline], tmpDir, genName
+  );
+
+  const lines = [];
+  const emit  = (...strs) => lines.push(...strs);
+
+  emit(
+    '* Auto-generated AUnit sequence harness — do not edit',
+    '',
+    '            rel                      ; relocatable OMF segment',
+    '            mx    %00                ; 16-bit A and X/Y',
+    '',
+    'Main',
+    '            clc',
+    '            xce                      ; native mode',
+    '            rep   #$30               ; 16-bit A and X/Y',
+    '',
+    '            phk',
+    '            plb                      ; DBR = program bank ($02)',
+    '',
+    '            jsl   AUnit_Init',
+    '',
+  );
+
+  let lastMx = 0;
+  steps.forEach((step, i) => {
+    const { type, label } = step;
+    emit(`* --- step ${i}: ${type}${label ? ' ' + label : ''} ---`);
+    lastMx = _emitSequenceStep(step, lastMx, '            ', emit, 'merlin32');
+  });
+
+  emit('* --- capture registers (end of sequence) ---');
+  emit('            php');
+  if (lastMx !== 0) {
+    emit('            rep   #$30');
+    emit('            mx    %00');
+  }
+  emit('            jsl   AUnit_CaptureRegs');
+  emit('');
+
+  const addrExpr = (label, offset = 0) => offset === 0 ? label : `${label}+${offset}`;
+
+  captures.forEach((item, i) => {
+    if (item.address !== undefined) {
+      const bank  = (item.address >>> 16) & 0xFF;
+      const lo    = item.address & 0xFFFF;
+      const bankS = `$${bank.toString(16).padStart(2, '0').toUpperCase()}`;
+      const loS   = `$${lo.toString(16).padStart(4, '0').toUpperCase()}`;
+      emit(
+        `* --- capture memory ${i}: ${bankS}/${loS.slice(1)} (${item.length} bytes) ---`,
+        `            lda   #${loS}`,
+        `            ldx   #${item.length}`,
+        `            ldy   #${bankS}`,
+        '            jsl   AUnit_AppendMemAt',
+        '',
+      );
+    } else {
+      const offset = item.offset ?? 0;
+      emit(
+        `* --- capture memory ${i}: ${addrExpr(item.label, offset)} (${item.length} bytes) ---`,
+        `            lda   #${addrExpr(item.label, offset)}`,
+        `            ldx   #${item.length}`,
+        '            jsl   AUnit_AppendMem',
+        '',
+      );
+    }
+  });
+
+  allocMemory.forEach((item, i) => {
+    const captureIdx = captures.length + i;
+    emit(
+      `* --- capture alloc ${captureIdx}: ${item.label} (${item.length} bytes) ---`,
+      `            lda   #${item.label}`,
+      `            ldx   #${item.length}`,
+      '            jsl   AUnit_AppendMem',
+      '',
+    );
+  });
+
+  emit(
+    '            jsl   AUnit_WriteResults',
+    '            rtl',
+    '',
+  );
+
+  allocMemory.forEach(item => {
+    emit(`${item.label}    ds    ${item.length}`);
+  });
+
+  emit('');
+
+  for (const p of beforePaths) emit(`            put   ${putPath(p)}`);
+  for (const p of afterPaths)  emit(`            put   ${putPath(p)}`);
+  emit(
+    `            put   ${putPath(aunitS)}`,
+    `            put   ${putPath(ioS)}`,
+  );
+
+  const source  = lines.join('\n') + '\n';
+  const genPath = join(tmpDir, genName + '.s');
+  await writeFile(genPath, source, 'utf8');
+
+  return await _runTestMerlin32(genPath, tmpDir, tmpDir, opts);
+}
+
+// ---------------------------------------------------------------------------
+// SequenceBuilder — accumulates steps and executes them as one harness
+// ---------------------------------------------------------------------------
+class SequenceBuilder {
+  constructor(runFn) {
+    this._run      = runFn;
+    this._steps    = [];
+    this._captures = [];
+  }
+
+  jsl(label, cfg = {}) { this._steps.push({ type: 'jsl', label, cfg }); return this; }
+  jsr(label, cfg = {}) { this._steps.push({ type: 'jsr', label, cfg }); return this; }
+
+  // src: string of assembly code to emit verbatim between surrounding steps.
+  // opts.mx: declares the mx state the snippet exits in (default: unchanged).
+  inline(src, opts = {}) { this._steps.push({ type: 'inline', src, opts }); return this; }
+
+  captureMemory(spec) { this._captures.push(spec); return this; }
+
+  run() { return this._run(this._steps, this._captures); }
+}
+
+// ---------------------------------------------------------------------------
 // cpu65816 — builder pattern for generated tests
 // ---------------------------------------------------------------------------
 
@@ -1151,9 +1538,143 @@ export function cpu65816(sharedConfig) {
     return ret;
   }
 
+  // -------------------------------------------------------------------------
+  // sequence — accumulate multiple calls into a single generated harness
+  //
+  // seqConfig (all optional):
+  //   includes    — additional source files for this sequence (appended after
+  //                 the shared cpu65816 includes).
+  //   mocks       — mock overrides merged on top of the shared cpu65816 mocks
+  //                 for the entire sequence (same static-stub semantics; no
+  //                 per-step overrides are possible within a single harness).
+  //   allocMemory — labeled storage declarations (ds N) placed in the data
+  //                 section after RTL; auto-captured into r.memory by label.
+  // -------------------------------------------------------------------------
+  function sequence(seqConfig = {}) {
+    const {
+      includes:    seqIncludes = [],
+      mocks:       seqMocks    = {},
+      allocMemory: rawAlloc    = [],
+    } = seqConfig;
+
+    const effectiveMocks = { ...sharedMocks, ...seqMocks };
+    const mockEntries = Object.entries(effectiveMocks).map(([name, raw], idx) =>
+      [name, _normalizeMock(raw), idx]
+    );
+    const mockNames = mockEntries.map(([name]) => name);
+
+    const allIncludes = [...includes, ...seqIncludes];
+
+    async function _runSequence(steps, rawCaptures) {
+      // Normalize captureMemory specs (same rules as cpu65816._call).
+      const normalizedCaptures = rawCaptures.map(spec => {
+        if (spec.as === 'shr') return { address: spec.address ?? SHR_ADDR, length: 0x8000 };
+        if (spec.as === undefined) return spec;
+        const size = _AS_SIZE[spec.as];
+        if (size === undefined) throw new Error(`sequence: unknown captureMemory type '${spec.as}'`);
+        const count = spec.count ?? 1;
+        if (spec.address !== undefined) return { address: spec.address, length: size * count };
+        return { label: spec.label, offset: spec.offset, length: size * count };
+      });
+
+      // Normalize allocMemory specs.
+      const normalizedAlloc = rawAlloc.map(spec => {
+        if (spec.as !== undefined) {
+          const size = _AS_SIZE[spec.as];
+          if (size === undefined) throw new Error(`sequence: unknown allocMemory type '${spec.as}'`);
+          return { ...spec, length: (spec.count ?? 1) * size };
+        }
+        if (spec.length === undefined)
+          throw new Error(`sequence: allocMemory entry '${spec.label}' must specify 'as' or 'length'`);
+        return { ...spec };
+      });
+
+      const suffix  = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const genName = `_aunit_seq_${suffix}`;
+      const tmpDir  = await mkdtemp(join(tmpdir(), 'au'));
+
+      try {
+        const runConfig = {
+          steps,
+          captures: normalizedCaptures,
+          allocMemory: normalizedAlloc,
+          mockEntries,
+          includes: allIncludes,
+          inline,
+        };
+
+        const result = assembler === 'merlin32'
+          ? await _runSequenceMerlin32(runConfig, genName, tmpDir, { keepArtifacts, trace })
+          : await _runSequenceOrca(runConfig, genName, tmpDir, { keepArtifacts, trace });
+
+        if (!result.ok)
+          throw new AssemblyError(`AUnit sequence harness failed (status ${result.status})`);
+
+        // Decode memory output — captureMemory specs first, then allocMemory.
+        const allCaptureSpecs = [...rawCaptures, ...rawAlloc];
+        const memOut = {}, imgOut = {}, shrJobs = [];
+
+        allCaptureSpecs.forEach((spec, i) => {
+          const entry = result.memory[i];
+          if (!entry) return;
+          const addr = spec.as === 'shr' ? (spec.address ?? SHR_ADDR) : spec.address;
+          const key  = spec.label !== undefined ? spec.label : addr.toString(16);
+          if (spec.as === 'shr') {
+            memOut[key] = entry.data;
+            if (spec.png) shrJobs.push({ key, data: entry.data, dest: typeof spec.png === 'string' ? spec.png : null });
+          } else if (spec.as !== undefined) {
+            memOut[key] = _decodeMemory(entry.data, spec.as, spec.count ?? 1);
+          } else {
+            memOut[key] = entry.data;
+          }
+        });
+
+        if (shrJobs.length > 0) {
+          const { shrBufToPng } = await import('./shr2png.mjs');
+          const { writeFile: _wf } = await import('node:fs/promises');
+          for (const { key, data, dest } of shrJobs) {
+            const png = await shrBufToPng(data);
+            if (dest) await _wf(dest, png);
+            imgOut[key] = png;
+          }
+        }
+
+        // Build r.mocks from 'C' call records.
+        const mocksOut = {};
+        for (const [name, cfg] of mockEntries) {
+          if (cfg.record) mocksOut[name] = [];
+        }
+        for (const callRecord of result.calls) {
+          const name = mockNames[callRecord.mockId];
+          if (name !== undefined && Object.hasOwn(mocksOut, name)) {
+            mocksOut[name].push({ ...callRecord.registers });
+          }
+        }
+
+        return {
+          ...result.registers,
+          memory: memOut,
+          images: imgOut,
+          values: result.values,
+          mocks:  mocksOut,
+          raw:    result.raw,
+        };
+      } finally {
+        if (keepArtifacts) {
+          console.log(`[aunit] sequence artifacts kept in: ${tmpDir}`);
+        } else {
+          await _rmRetry(tmpDir);
+        }
+      }
+    }
+
+    return new SequenceBuilder(_runSequence);
+  }
+
   return {
-    jsl: (label, cfg) => _call('jsl', label, cfg),
-    jsr: (label, cfg) => _call('jsr', label, cfg),
+    jsl:      (label, cfg) => _call('jsl', label, cfg),
+    jsr:      (label, cfg) => _call('jsr', label, cfg),
+    sequence,
   };
 }
 

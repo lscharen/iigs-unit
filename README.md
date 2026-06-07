@@ -118,7 +118,7 @@ Associates a name string with a 16-bit value for convenient assertion in JS.
 
 ## `cpu65816` — Primary API for Generated Tests
 
-`cpu65816` is the recommended entry point for parametric tests. It captures shared configuration once and returns `jsl` and `jsr` caller functions. Each call generates a complete test harness in an OS temp directory, assembles it, runs it, and returns a result object.
+`cpu65816` is the recommended entry point for parametric tests. It captures shared configuration once and returns `jsl`, `jsr`, and `sequence` caller functions. Each `jsl`/`jsr` call generates a complete test harness in an OS temp directory, assembles it, runs it, and returns a result object. `sequence` builds a multi-step harness from a fluent chain of calls (see [Sequences](#sequences--multi-step-harnesses)).
 
 ```javascript
 import { describe, test, expect } from 'vitest';
@@ -160,10 +160,22 @@ describe('ByteToString', () => {
 | `assembler` | string | `'orca'` | `'orca'` or `'merlin32'`. |
 | `includes` | Array | `[]` | Source files to include. Each entry is a `string` (absolute path) or `{ src: string, placement?, order? }` (path with explicit positioning). |
 | `inline` | Array | `[]` | Inline assembly snippets. Each entry is a `string` (literal source) or `{ src: string, placement?, order? }`. |
+| `mocks` | object | `{}` | Mock stubs for external functions called by the function under test. Keys are assembly label names; values are mock configs (see [Mocking](#mocking-external-functions)). |
 | `keepArtifacts` | boolean | `false` | Keep the temp directory after the run (logs its path). |
 | `trace` | boolean | `false` | Pass `--trace-gsos` to iix. |
 
 ### Per-call config (`jsl` / `jsr`)
+
+Per-call config also accepts a `mocks` key that is merged on top of the builder-level `mocks` (per-call entries override by name):
+
+```javascript
+const r = await jsl('MyFunc', {
+  mocks: { 'ExtFunc': { returns: { A: 0x00FF } } }, // overrides shared mock
+  ...
+});
+```
+
+Full per-call config reference:
 
 ```javascript
 const r = await jsl('MyFunc', {
@@ -175,6 +187,9 @@ const r = await jsl('MyFunc', {
   SP:  0x01FF,      // stack pointer
   DBR: 0x02,        // data bank register (8-bit)
   P:   0x30,        // processor status (8-bit)
+
+  // --- per-call mock overrides (merged on top of builder-level mocks) ---
+  mocks: { 'ExtFunc': { returns: { A: 0x00FF } } },
 
   // --- per-call inline assembly (merged with builder-level inline) ---
   inline: [`
@@ -301,6 +316,11 @@ r.images   // object — { label: PngBuffer } for every 'shr' spec that included
 
 r.values   // object — { name: value } from V records written by the assembly
 
+r.mocks    // object — { label: CallRecord[] } for every mock declared with record: true
+           //   Each CallRecord has { A, X, Y, P, DP, SP, DBR, K } — the register values
+           //   as they were at the moment the mock was entered.
+           //   Always present (empty object {} when no recording mocks were declared).
+
 r.raw      // Buffer — the complete out.dat binary
 ```
 
@@ -338,6 +358,328 @@ const r = await jsl('MyFunc', {
 | `mem.asciiz(str)` | — | ASCII | NUL-terminated |
 
 All methods accept a single value, variadic values, or an array, and return a `Buffer`.
+
+---
+
+## Mocking External Functions
+
+When the function under test calls external subroutines (GS/OS toolbox calls, library functions, or other modules), those symbols must be resolved at link time. The `mocks` config replaces them with generated stubs that return fixed values and, optionally, record every call's incoming register state.
+
+Mocks are declared in the `mocks` field of either the `cpu65816` builder config (shared across all calls in the `describe` block) or in the per-call config (overrides the shared value for that one invocation).
+
+### Basic stub — return a fixed value
+
+```javascript
+const { jsl } = cpu65816({
+  includes:  [SRC],
+  assembler: 'merlin32',
+  mocks: {
+    'ExtFunc': { returns: { A: 0x0042 } },
+  },
+});
+
+const r = await jsl('MyFunc');
+expect(r.A).toBe(0x0042);  // whatever ExtFunc would have returned
+```
+
+**Shorthand**: a plain number is equivalent to `{ returns: { A: N } }`:
+
+```javascript
+mocks: { 'ExtFunc': 0x0042 }
+```
+
+### Mock config reference
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `returns.A` | number | — | Value loaded into A before the stub returns. |
+| `returns.X` | number | — | Value loaded into X before the stub returns. |
+| `returns.Y` | number | — | Value loaded into Y before the stub returns. |
+| `returns.carry` | boolean | — | `true` sets the carry flag; `false` clears it. Omit to leave the flag unchanged (only relevant when `record` is false; recording stubs restore the caller's P via `plp`). |
+| `record` | boolean | `false` | Capture incoming registers on every invocation. Results appear in `r.mocks[label]`. |
+| `callType` | `'jsl'` \| `'jsr'` | `'jsl'` | How the function under test calls the mock. Must match the actual call instruction in your assembly code. |
+
+Unspecified `returns` fields are passed through from the caller unchanged (for non-recording stubs). For recording stubs, A and X are explicitly restored if not overridden, because `AUnit_RecordCall` clobbers those registers.
+
+### Carry flag example
+
+```javascript
+mocks: {
+  'ReadByte': { returns: { A: 0x0041, carry: false } },  // success
+  'TryOpen':  { returns: { A: 0x0001, carry: true  } },  // error path
+}
+```
+
+### Recording calls
+
+Add `record: true` to capture the register state at each invocation. Results appear in `r.mocks` as an array of `{ A, X, Y, P, DP, SP, DBR, K }` objects, one per call, in order.
+
+```javascript
+const { jsl } = cpu65816({
+  includes: [SRC],
+  mocks: { 'ExtFunc': { returns: { A: 0x0007 }, record: true } },
+});
+
+const r = await jsl('MockTwice');          // MockTwice calls ExtFunc twice
+
+expect(r.mocks.ExtFunc).toHaveLength(2);
+expect(r.mocks.ExtFunc[0].A).toBe(0x0000); // first call: A was 0
+expect(r.mocks.ExtFunc[1].A).toBe(0x0001); // second call: A was 1
+expect(r.A).toBe(0x0007);                  // return value from the last call
+```
+
+When `record: false` (the default), `r.mocks` is an empty object `{}`.
+
+### Per-call mock override
+
+The shared mock is used for every `jsl`/`jsr` call in the block. A per-call `mocks` entry replaces it for that one invocation only:
+
+```javascript
+const { jsl } = cpu65816({
+  includes: [SRC],
+  mocks: { 'ExtFunc': { returns: { A: 0x0001 } } },
+});
+
+const r1 = await jsl('MyFunc');                             // A = 0x0001
+const r2 = await jsl('MyFunc', {
+  mocks: { 'ExtFunc': { returns: { A: 0x00FF } } },         // A = 0x00FF
+});
+```
+
+### Multiple mocks
+
+Any number of functions can be mocked simultaneously. Each key in the `mocks` object generates one stub:
+
+```javascript
+mocks: {
+  'OpenFile':  { returns: { A: 0x0000 } },          // success
+  'ReadBlock': { returns: { A: 0x0080 }, record: true },
+  'CloseFile': { returns: { A: 0x0000 } },
+}
+```
+
+### ORCA/M vs Merlin32
+
+The stub code is generated in the correct syntax for the selected assembler automatically. ORCA/M stubs are generated as standalone `start`/`end` segments placed in the `after` group (so they never shadow real definitions in your `includes` files). Merlin32 stubs are placed inline in the same segment.
+
+No changes are needed in your assembly source files — mocks are pure test infrastructure injected at harness generation time.
+
+---
+
+## Sequences — Multi-Step Harnesses
+
+`jsl` and `jsr` each generate, assemble, and run a complete harness for one function call. That covers most tests, but some correctness properties only emerge across a chain of calls: a write followed by a read, a state machine stepped through several transitions, a hardware register bank that must be initialised in order.
+
+Before sequences, the only option for multi-call tests was a hand-written `.s` harness passed to `runGeneratedTest({ harnessFile })`. Sequences eliminate that overhead — the entire test stays in JavaScript, and mocks, `allocMemory`, and `captureMemory` all work identically to single-call mode.
+
+### Quickstart
+
+`cpu65816()` returns a `sequence` function alongside `jsl` and `jsr`:
+
+```javascript
+import { describe, test, expect } from 'vitest';
+import { join }                   from 'node:path';
+import { cpu65816 }               from 'iigs-unit';
+
+const SRC = join(process.env.SRC_ROOT, 'ppu/ppu_regs.s');
+
+describe('PPU write-then-read', () => {
+  const { sequence } = cpu65816({ includes: [SRC], assembler: 'merlin32' });
+
+  test('two PPUDATA_WRITEs are visible on PPUDATA_READ', async () => {
+    const r = await sequence({
+      allocMemory: [{ label: 'readBuf', length: 2 }],
+    })
+      .jsl('PPUADDR_WRITE', { A: 0x20, mx: 3 })  // latch high byte of address
+      .jsl('PPUADDR_WRITE', { A: 0x00 })          // latch low byte
+      .jsl('PPUDATA_WRITE', { A: 0x42 })          // write $42
+      .jsl('PPUADDR_WRITE', { A: 0x20 })          // reset address
+      .jsl('PPUADDR_WRITE', { A: 0x00 })
+      .jsl('PPUDATA_READ')
+      .inline('            sta   readBuf+0')       // save first result
+      .jsl('PPUDATA_READ')
+      .inline('            sta   readBuf+1')       // save second result
+      .run();
+
+    expect(r.memory.readBuf.readUInt8(0)).toBe(0x42);
+    expect(r.memory.readBuf.readUInt8(1)).toBe(0x00);
+  });
+});
+```
+
+All steps share a single assembled harness and a single GoldenGate process. In-memory state written by one step — hardware registers, shared variables, anything in the address space — is visible to every subsequent step, exactly as it would be at runtime.
+
+### `sequence()` config
+
+`sequence(seqConfig?)` is called on the `cpu65816` object. All fields are optional:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `includes` | Array | `[]` | Additional source files for this sequence, appended after the shared `cpu65816` includes. |
+| `mocks` | object | `{}` | Mock overrides for this sequence, merged on top of the shared `cpu65816` mocks. Applied to the entire harness — no per-step override is possible. |
+| `allocMemory` | Array | `[]` | Labeled storage (`ds N`) placed in the data area after `RTL` and auto-captured into `r.memory`. Same shape as per-call `allocMemory`. |
+
+### Builder methods
+
+#### `.jsl(label, stepConfig?)` / `.jsr(label, stepConfig?)`
+
+Appends a function call step. `stepConfig` accepts the same register fields as single-call `jsl`/`jsr` — `A`, `X`, `Y`, `DP`, `DBR`, `SP`, `P` — plus one new field:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `mx` | `0` \| `1` \| `2` \| `3` | inherited | Processor mode to be active when the call executes. Bit 1 = M flag (0 = 16-bit A, 1 = 8-bit A); bit 0 = X flag (0 = 16-bit X/Y, 1 = 8-bit X/Y). The builder emits the minimal `sep`/`rep` pair to reach the requested mode. |
+
+Register setup (when any register value is specified) always runs in 16-bit mode so that immediate sizes are predictable, then the `mx` transition is applied before the call:
+
+```
+rep  #$30          ; widen for safe register loads
+lda  #$0042        ; 16-bit immediate
+sep  #$30          ; switch to 8-bit before the call  (mx: 3)
+jsl  PPUDATA_WRITE
+```
+
+If `mx` is not specified on a step, the mode set by the previous step carries forward. The sequence starts in 16-bit mode (`mx = 0`).
+
+#### `.inline(src, opts?)`
+
+Emits `src` verbatim into the execution stream at the current position in the chain. Use it to save a return value, mask bits, or perform any one-liner that does not warrant a separate function call:
+
+```javascript
+.jsl('ReadByte')
+.inline('            sta   resultBuf,x')
+.inline('            inx')
+```
+
+`src` may be a multiline string — each `\n`-separated line is emitted as its own source line.
+
+`opts.mx` (optional) declares the mode the snippet exits in. Set it when the snippet itself contains a `sep`/`rep` instruction, so the builder knows the correct mode for any `mx` transition it needs to emit before the next step.
+
+#### `.captureMemory(spec)`
+
+Appends a memory capture that runs after all steps complete. Accepts the same spec shape as single-call `captureMemory` (label or address, `length` or `as`+`count`, `png` for SHR captures). All `.captureMemory()` calls are collected and emitted in order, after the final register capture and before `AUnit_WriteResults`.
+
+Multiple captures can be chained:
+
+```javascript
+sequence()
+  .jsl('Render')
+  .captureMemory({ as: 'shr', png: true })           // full screen
+  .captureMemory({ label: 'spriteTable', length: 32 }) // sprite data
+  .run();
+```
+
+#### `.run()`
+
+Finalises the builder, generates the harness, assembles it, runs it, and returns a `Promise` that resolves to the same result shape as `jsl`/`jsr`:
+
+```javascript
+r.A        // accumulator after the last step
+r.X
+r.Y
+r.P
+// ... other registers ...
+
+r.memory   // { label: value } for captureMemory + allocMemory
+r.mocks    // { label: CallRecord[] } for recording mocks (record: true)
+r.values   // { name: value } from AUnit_AppendValue V records
+r.raw      // complete out.dat Buffer
+```
+
+Registers reflect the state at the end of the sequence (after the last `.jsl()`, `.jsr()`, or `.inline()` step). There is no per-step register history; save intermediate values using `.inline()` and `allocMemory` labels if they are needed.
+
+`run()` throws `AssemblyError` on assembly or harness failure, matching single-call behaviour.
+
+### mx mode in detail
+
+The `mx` value encodes the 65816 M and X processor status bits directly, matching Merlin32's `mx %NN` directive:
+
+| `mx` | Merlin32 | A width | X/Y width |
+|------|----------|---------|-----------|
+| `0`  | `%00`    | 16-bit  | 16-bit    |
+| `1`  | `%01`    | 16-bit  | 8-bit     |
+| `2`  | `%10`    | 8-bit   | 16-bit    |
+| `3`  | `%11`    | 8-bit   | 8-bit     |
+
+The builder emits only the bits that change. Going from `mx: 3` to `mx: 0` emits `rep #$30`; going from `mx: 0` to `mx: 2` (8-bit A, 16-bit X) emits `sep #$20`. A step with no `mx` key inherits the mode from the preceding step, so you only need to specify `mx` once at the start of a run of same-mode calls:
+
+```javascript
+sequence()
+  .jsl('Init',          { mx: 3 })    // sep #$30 emitted here
+  .jsl('WriteControl',  { A: 0x80 })  // mode still 3; no sep/rep
+  .jsl('WriteControl',  { A: 0x00 })  // mode still 3; no sep/rep
+  .jsl('ReadStatus',    { mx: 0 })    // rep #$30 emitted here
+  .run();
+```
+
+### Sequences with mocks
+
+Mocks declared on `cpu65816()` are automatically available in sequences. A sequence-level `mocks` entry (in `sequence({ mocks: {...} })`) overrides the shared value for that function across the entire harness:
+
+```javascript
+const { sequence } = cpu65816({
+  includes: [SRC],
+  mocks: { 'GetTick': { returns: { A: 0x0000 } } },
+});
+
+// override GetTick for this one test
+const r = await sequence({
+  mocks: { 'GetTick': { returns: { A: 0x0100 } } },
+})
+  .jsl('WaitForVBlank')
+  .jsl('ReadStatus')
+  .run();
+```
+
+Recording mocks (`record: true`) accumulate call history across all steps in the sequence. `r.mocks.GetTick` is a flat array of every invocation in call order:
+
+```javascript
+const r = await sequence({
+  mocks: { 'GetTick': { returns: { A: 0x0001 }, record: true } },
+})
+  .jsl('PollTwice')   // calls GetTick twice
+  .run();
+
+expect(r.mocks.GetTick).toHaveLength(2);
+expect(r.mocks.GetTick[0].A).toBe(0x0000);  // A on first entry
+expect(r.mocks.GetTick[1].A).toBe(0x0000);  // A on second entry
+```
+
+Per-step mock overrides (different return values per call within a sequence) are not supported — mock stubs are static assembly generated once for the whole harness. Use an `.inline()` snippet with explicit dispatch logic if per-invocation varying returns are required.
+
+### `allocMemory` in sequences
+
+`allocMemory` declared in `sequence()` generates `ds N` labels in the harness data section (after `RTL`, outside the execution path) and auto-captures them into `r.memory`:
+
+```javascript
+const r = await sequence({
+  allocMemory: [
+    { label: 'out0', as: 'byte' },
+    { label: 'out1', as: 'byte' },
+  ],
+})
+  .jsl('ReadByte')
+  .inline('            sep   #$20')
+  .inline('            sta   out0', { mx: 3 })
+  .jsl('ReadByte')
+  .inline('            sta   out1', { mx: 3 })
+  .run();
+
+expect(r.memory.out0).toBe(0x42);
+expect(r.memory.out1).toBe(0x43);
+```
+
+Labels declared in `allocMemory` are also visible to `.inline()` snippets throughout the sequence, since they are part of the same segment.
+
+### ORCA/M vs Merlin32
+
+Sequences work with both assemblers. The generated harness syntax differs (`copy`/`start`/`end` for ORCA/M, `put`/`rel` for Merlin32), but the JS API is identical. Select the assembler via the shared `cpu65816` config:
+
+```javascript
+const { sequence } = cpu65816({ includes: [SRC], assembler: 'orca' });    // ORCA/M
+const { sequence } = cpu65816({ includes: [SRC], assembler: 'merlin32' }); // Merlin32
+```
+
+ORCA/M inline snippets that define labeled storage must use `start`/`end` wrappers and cannot be used inside a sequence step directly — use `allocMemory` or a file in `includes` instead. Merlin32 inline snippets share the enclosing segment and can reference any label in scope.
 
 ---
 
@@ -741,7 +1083,9 @@ iigs-unit/
     adr-002-mem-typed-buffer-builder.md
     adr-003-merlin32-path-handling.md
     adr-004-include-path-normalization.md
+    adr-005-mocking.md
+    adr-006-sequences.md
   test/
-    orca/              ORCA/M tests (generated + custom harness)
-    merlin32/          Merlin32 tests (generated + custom harness)
+    orca/              ORCA/M tests (generated + custom harness + mock + sequence tests)
+    merlin32/          Merlin32 tests (generated + custom harness + mock + sequence tests)
 ```
