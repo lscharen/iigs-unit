@@ -770,11 +770,15 @@ async function _runGeneratedOrca(config, genName, tmpDir, opts) {
   memory.forEach((item, i) => {
     const data = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data);
     if (data.length === 0) return;
-    emit(`_AUSetup${i} dc h'${data.toString('hex').toUpperCase()}'`);
+    emit(..._hexLinesOrca(`_AUSetup${i}`, data));
   });
 
   allocMemory.forEach(item => {
-    emit(`${item.label}    ds    ${item.length}`);
+    if (item.data) {
+      emit(..._hexLinesOrca(`${item.label}   `, item.data));
+    } else {
+      emit(`${item.label}    ds    ${item.length}`);
+    }
   });
 
   emit(
@@ -941,11 +945,15 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
   memory.forEach((item, i) => {
     const data = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data);
     if (data.length === 0) return;
-    emit(`_AUSetup${i} hex   ${data.toString('hex').toUpperCase()}`);
+    emit(..._hexLinesMerlin(`_AUSetup${i}`, data));
   });
 
   allocMemory.forEach(item => {
-    emit(`${item.label}    ds    ${item.length}`);
+    if (item.data) {
+      emit(..._hexLinesMerlin(`${item.label}   `, item.data));
+    } else {
+      emit(`${item.label}    ds    ${item.length}`);
+    }
   });
 
   emit('');
@@ -961,6 +969,36 @@ async function _runGeneratedMerlin32(config, genName, tmpDir, opts) {
   // source file directory (genPath's dir = tmpDir), so cwd = tmpDir is correct.
   // _runTestMerlin32 generates the AUnit runtime as a second segment automatically.
   return await _runTestMerlin32(genPath, tmpDir, tmpDir, opts);
+}
+
+// ---------------------------------------------------------------------------
+// Hex data emission helpers — split into 64-byte (128 hex char) chunks so
+// Merlin32's line-length limit is not exceeded, and ORCA matches the layout.
+// ---------------------------------------------------------------------------
+
+// Returns an array of Merlin32 'hex' directive lines for the given data buffer.
+// The first line carries `label`; continuation lines are indented to column 10.
+function _hexLinesMerlin(label, data) {
+  const hexStr = (Buffer.isBuffer(data) ? data : Buffer.from(data)).toString('hex').toUpperCase();
+  const lines = [];
+  for (let i = 0; i < hexStr.length || i === 0; i += 128) {
+    const chunk = hexStr.slice(i, i + 128) || '';
+    if (i === 0) lines.push(`${label} hex   ${chunk}`);
+    else         lines.push(`          hex   ${chunk}`);
+  }
+  return lines;
+}
+
+// Returns an array of ORCA/M 'dc h''...' directive lines for the given data buffer.
+function _hexLinesOrca(label, data) {
+  const hexStr = (Buffer.isBuffer(data) ? data : Buffer.from(data)).toString('hex').toUpperCase();
+  const lines = [];
+  for (let i = 0; i < hexStr.length || i === 0; i += 128) {
+    const chunk = hexStr.slice(i, i + 128) || '';
+    if (i === 0) lines.push(`${label} dc    h'${chunk}'`);
+    else         lines.push(`          dc    h'${chunk}'`);
+  }
+  return lines;
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,7 +1302,11 @@ async function _runSequenceOrca(config, genName, tmpDir, opts) {
   );
 
   allocMemory.forEach(item => {
-    emit(`${item.label}    ds    ${item.length}`);
+    if (item.data) {
+      emit(..._hexLinesOrca(`${item.label}   `, item.data));
+    } else {
+      emit(`${item.label}    ds    ${item.length}`);
+    }
   });
 
   emit(
@@ -1397,7 +1439,11 @@ async function _runSequenceMerlin32(config, genName, tmpDir, opts) {
   );
 
   allocMemory.forEach(item => {
-    emit(`${item.label}    ds    ${item.length}`);
+    if (item.data) {
+      emit(..._hexLinesMerlin(`${item.label}   `, item.data));
+    } else {
+      emit(`${item.label}    ds    ${item.length}`);
+    }
   });
 
   emit('');
@@ -1432,6 +1478,10 @@ class SequenceBuilder {
 
   captureMemory(spec) { this._captures.push(spec); return this; }
 
+  // fn receives this builder and may call any builder methods on it.
+  // Returns this for chaining: seq.step(_ => helper(_, args))
+  step(fn) { fn(this); return this; }
+
   run() { return this._run(this._steps, this._captures); }
 }
 
@@ -1463,6 +1513,7 @@ export function cpu65816(sharedConfig) {
     keepArtifacts = false,
     trace         = false,
     mocks:        sharedMocks = {},
+    allocMemory:  sharedAlloc = [],
   } = sharedConfig;
 
   async function _call(callMode, label, callConfig = {}) {
@@ -1511,7 +1562,17 @@ export function cpu65816(sharedConfig) {
     // Normalize allocMemory: same shape as captureMemory.
     // With 'as': length is derived from the type size × count; result is typed numbers.
     // Without 'as': 'length' must be given directly; result is a raw Buffer (supports .toString()).
-    const normalizedAlloc = allocMemory.map(spec => {
+    // Per-call entries override shared entries when labels match.
+    const mergedAlloc = [...new Map([...sharedAlloc, ...allocMemory].map(s => [s.label, s])).values()];
+    const normalizedAlloc = mergedAlloc.map(spec => {
+      if (spec.data !== undefined) {
+        const data = Buffer.isBuffer(spec.data) ? spec.data : Buffer.from(spec.data);
+        if (spec.as !== undefined) {
+          const size = _AS_SIZE[spec.as];
+          if (size === undefined) throw new Error(`cpu65816: unknown allocMemory type '${spec.as}'`);
+        }
+        return { ...spec, data, length: data.length };
+      }
       if (spec.as !== undefined) {
         const size = _AS_SIZE[spec.as];
         if (size === undefined) throw new Error(`cpu65816: unknown allocMemory type '${spec.as}'`);
@@ -1543,16 +1604,23 @@ export function cpu65816(sharedConfig) {
     // order) to match the order passed to runGeneratedTest.  Each spec is
     // keyed by label (assembly symbol) or, when only address is given, by
     // the 24-bit address as a lowercase hex string (e.g. 'e12000').
-    const allCaptureSpecs = [...captureMemory, ...allocMemory];
-    const memOut  = {};
-    const imgOut  = {};
-    const shrJobs = [];
+    // captureMemory entries come first; if one shares a label with an
+    // allocMemory entry the captureMemory interpretation (as/count) wins.
+    const allCaptureSpecs = [...captureMemory, ...mergedAlloc];
+    const memOut    = {};
+    const labelsOut = {};
+    const imgOut    = {};
+    const shrJobs   = [];
 
     allCaptureSpecs.forEach((spec, i) => {
       const entry = result.memory[i];
       if (!entry) return;
       const addr = spec.as === 'shr' ? (spec.address ?? SHR_ADDR) : spec.address;
       const key  = spec.label !== undefined ? spec.label : addr.toString(16);
+      if (spec.label !== undefined && !Object.hasOwn(labelsOut, spec.label)) {
+        labelsOut[spec.label] = entry.address;
+      }
+      if (Object.hasOwn(memOut, key)) return;
       if (spec.as === 'shr') {
         memOut[key] = entry.data;
         if (spec.png) {
@@ -1590,6 +1658,7 @@ export function cpu65816(sharedConfig) {
     const ret = {
       ...result.registers,
       memory: memOut,
+      labels: labelsOut,
       images: imgOut,
       values: result.values,
       mocks:  mocksOut,
@@ -1639,7 +1708,17 @@ export function cpu65816(sharedConfig) {
       });
 
       // Normalize allocMemory specs.
-      const normalizedAlloc = rawAlloc.map(spec => {
+      // Per-sequence entries override shared entries when labels match.
+      const mergedAlloc = [...new Map([...sharedAlloc, ...rawAlloc].map(s => [s.label, s])).values()];
+      const normalizedAlloc = mergedAlloc.map(spec => {
+        if (spec.data !== undefined) {
+          const data = Buffer.isBuffer(spec.data) ? spec.data : Buffer.from(spec.data);
+          if (spec.as !== undefined) {
+            const size = _AS_SIZE[spec.as];
+            if (size === undefined) throw new Error(`sequence: unknown allocMemory type '${spec.as}'`);
+          }
+          return { ...spec, data, length: data.length };
+        }
         if (spec.as !== undefined) {
           const size = _AS_SIZE[spec.as];
           if (size === undefined) throw new Error(`sequence: unknown allocMemory type '${spec.as}'`);
@@ -1672,14 +1751,20 @@ export function cpu65816(sharedConfig) {
           throw new AssemblyError(`AUnit sequence harness failed (status ${result.status})`);
 
         // Decode memory output — captureMemory specs first, then allocMemory.
-        const allCaptureSpecs = [...rawCaptures, ...rawAlloc];
-        const memOut = {}, imgOut = {}, shrJobs = [];
+        // If a captureMemory entry shares a label with an allocMemory entry,
+        // the captureMemory interpretation (as/count) wins.
+        const allCaptureSpecs = [...rawCaptures, ...mergedAlloc];
+        const memOut = {}, labelsOut = {}, imgOut = {}, shrJobs = [];
 
         allCaptureSpecs.forEach((spec, i) => {
           const entry = result.memory[i];
           if (!entry) return;
           const addr = spec.as === 'shr' ? (spec.address ?? SHR_ADDR) : spec.address;
           const key  = spec.label !== undefined ? spec.label : addr.toString(16);
+          if (spec.label !== undefined && !Object.hasOwn(labelsOut, spec.label)) {
+            labelsOut[spec.label] = entry.address;
+          }
+          if (Object.hasOwn(memOut, key)) return;
           if (spec.as === 'shr') {
             memOut[key] = entry.data;
             if (spec.png) shrJobs.push({ key, data: entry.data, dest: typeof spec.png === 'string' ? spec.png : null });
@@ -1715,6 +1800,7 @@ export function cpu65816(sharedConfig) {
         return {
           ...result.registers,
           memory: memOut,
+          labels: labelsOut,
           images: imgOut,
           values: result.values,
           mocks:  mocksOut,

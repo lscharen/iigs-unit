@@ -45,6 +45,31 @@ describe.skipIf(!hasMerlin)('sequence() — Merlin32', () => {
     });
   });
 
+  describe('step() helper', () => {
+    function addOneTwice(seq) {
+      return seq
+        .jsl('AddOne')
+        .jsl('AddOne');
+    }
+
+    test('step() applies a helper function inline without breaking the chain', async () => {
+      const r = await sequence()
+        .jsl('AddOne', { A: 0x0001 })     // A = 2
+        .step(s => addOneTwice(s))         // A = 4
+        .jsl('Double')                     // A = 8
+        .run();
+      expect(r.A).toBe(0x0008);
+    });
+
+    test('step() can appear first in a chain with register setup inside', async () => {
+      const r = await sequence()
+        .step(s => s.jsl('AddOne', { A: 0x0005 }))  // A = 6
+        .jsl('Double')                               // A = 12
+        .run();
+      expect(r.A).toBe(0x000C);
+    });
+  });
+
   describe('inline steps', () => {
     test('inline can manipulate A between calls', async () => {
       const r = await sequence()
