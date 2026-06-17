@@ -161,6 +161,7 @@ describe('ByteToString', () => {
 | `includes` | Array | `[]` | Source files to include. Each entry is a `string` (absolute path) or `{ src: string, placement?, order? }` (path with explicit positioning). |
 | `inline` | Array | `[]` | Inline assembly snippets. Each entry is a `string` (literal source) or `{ src: string, placement?, order? }`. |
 | `mocks` | object | `{}` | Mock stubs for external functions called by the function under test. Keys are assembly label names; values are mock configs (see [Mocking](#mocking-external-functions)). |
+| `allocMemory` | Array | `[]` | Labeled storage (`ds N`) shared across all calls in the block. Per-call `allocMemory` entries override shared entries by label. Same shape as per-call `allocMemory`. |
 | `keepArtifacts` | boolean | `false` | Keep the temp directory after the run (logs its path). |
 | `trace` | boolean | `false` | Pass `--trace-gsos` to iix. |
 
@@ -238,7 +239,30 @@ The special type `as: 'shr'` captures the full 32 KB Apple IIgs Super Hi-Res scr
 
 The key in both `r.memory` and `r.images` is the `label` if one is supplied, or the 24-bit address as a lowercase hex string (e.g. `'e12000'`) if only `address` is used or the default SHR address is implied.
 
-**`allocMemory`.** Declares a `ds N` label in the generated harness (zeroed storage), which the function under test can write to. Each entry is automatically appended to the capture list, so results appear in `r.memory` keyed by label alongside any `captureMemory` entries. The same `as`/`count` vs `length` rules apply.
+**`allocMemory`.** Declares a `ds N` label in the generated harness (zeroed storage), which the function under test can write to. Each entry is automatically appended to the capture list, so results appear in `r.memory` keyed by label alongside any `captureMemory` entries. The same `as`/`count` vs `length` rules apply. You may also supply `data` (a `Buffer` or `number[]`) instead of `length` to pre-initialise the block with known bytes; the block size is derived from the data length.
+
+**`r.labels`.** Every `captureMemory` and `allocMemory` entry that carries a `label` also populates `r.labels[label]` with the **16-bit address** of that label as assembled. The value is the same number the CPU would load via `lda #label`. This is useful when the code under test computes byte offsets from a program label — for example, jumping into an unrolled loop — and the test needs to verify the arithmetic:
+
+```javascript
+const { jsl } = cpu65816({ includes: [SRC] });
+
+test('offset from loop_table matches expected entry point', async () => {
+  const r = await jsl('ComputeJump', {
+    A: 3,                                              // index
+    allocMemory: [
+      { label: 'loop_table', length: 32 },            // the unrolled loop
+      { label: 'loop_end',   length: 1  },            // sentinel after the loop
+    ],
+  });
+  // The function should place &loop_table[3*4] in A
+  const expected = (r.labels.loop_table + 3 * 4) & 0xFFFF;
+  expect(r.A).toBe(expected);
+  // Sanity: labels are contiguous
+  expect(r.labels.loop_end - r.labels.loop_table).toBe(32);
+});
+```
+
+If a `captureMemory` entry and an `allocMemory` entry share the same label, the address recorded in `r.labels` comes from whichever entry appears first (i.e. `captureMemory` takes precedence), but both point to the same physical memory so the address is always the same.
 
 **`inline` (shared and per-call).** Supplies assembly source code as a string directly in the test file rather than on disk. Useful when the function under test needs a small helper, a mock callback, or a lookup table that is too complex for `memory` but too trivial to warrant a separate `.s` file.
 
@@ -553,6 +577,27 @@ Emits `src` verbatim into the execution stream at the current position in the ch
 `src` may be a multiline string — each `\n`-separated line is emitted as its own source line.
 
 `opts.mx` (optional) declares the mode the snippet exits in. Set it when the snippet itself contains a `sep`/`rep` instruction, so the builder knows the correct mode for any `mx` transition it needs to emit before the next step.
+
+#### `.step(fn)`
+
+Calls `fn(builder)` and returns the builder for chaining. Use it to extract reusable step sequences into helper functions without breaking the fluent chain:
+
+```javascript
+function writeAddress(seq, hi, lo) {
+  return seq
+    .jsl('PPUADDR_WRITE', { A: hi })
+    .jsl('PPUADDR_WRITE', { A: lo });
+}
+
+const r = await sequence()
+  .step(s => writeAddress(s, 0x20, 0x00))
+  .jsl('PPUDATA_WRITE', { A: 0x42 })
+  .step(s => writeAddress(s, 0x20, 0x00))
+  .jsl('PPUDATA_READ')
+  .run();
+```
+
+`fn` may call any builder method (`.jsl`, `.jsr`, `.inline`, `.captureMemory`, even `.step` recursively). The return value of `fn` is ignored; `.step` always returns the original builder.
 
 #### `.captureMemory(spec)`
 
